@@ -9,11 +9,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session, joinedload
 
-from app.config import settings
+from app.config import is_valid_cron_secret, settings, verify_cron_secret
 from app.database import get_db
 from app.models import (
     Coupon,
@@ -72,12 +73,7 @@ def _enforce_ip_rate_limit(request: Request, bucket: str, max_calls: int = 30, w
         _RATE_BUCKETS[key] = hits
 
 
-def _is_valid_cron_secret(x_cron_secret: Optional[str]) -> bool:
-    expected = (settings.cron_secret or "").strip()
-    provided = (x_cron_secret or "").strip()
-    if not expected or not provided:
-        return False
-    return hmac.compare_digest(provided, expected)
+_is_valid_cron_secret = is_valid_cron_secret
 
 
 def clear_api_cache() -> None:
@@ -589,16 +585,26 @@ def get_match_detail(
 @router.post("/matches/{match_id}/ai-summary")
 def create_or_get_ai_summary(
     match_id: int,
+    request: Request,
     force: bool = False,
     prediction_id: Optional[int] = None,
     x_cron_secret: Optional[str] = Header(default=None),
     db: Session = Depends(get_db),
 ):
+    _enforce_ip_rate_limit(request, "ai_summary_ip", max_calls=12, window_sec=60.0)
+    _enforce_ip_rate_limit(request, f"ai_summary_match:{match_id}", max_calls=3, window_sec=60.0)
     m = db.query(Match).filter(Match.id == match_id).first()
     if not m:
         raise HTTPException(status_code=404, detail="Match not found")
-    effective_force = bool(force and _is_valid_cron_secret(x_cron_secret))
-    text, src = generate_match_summary(db, m, force_refresh=effective_force, prediction_id=prediction_id)
+    is_admin = is_valid_cron_secret(x_cron_secret)
+    effective_force = bool(force and is_admin)
+    effective_prediction_id = prediction_id if is_admin else None
+    text, src = generate_match_summary(
+        db,
+        m,
+        force_refresh=effective_force,
+        prediction_id=effective_prediction_id,
+    )
     return {"match_id": m.id, "ai_summary": text, "ai_source": src}
 
 
@@ -613,11 +619,38 @@ def trigger_manual_refresh(
     x_cron_secret: Optional[str] = Header(default=None),
     db: Session = Depends(get_db),
 ):
-    if not _is_valid_cron_secret(x_cron_secret):
-        raise HTTPException(status_code=403, detail="Invalid cron secret")
+    verify_cron_secret(x_cron_secret)
 
     if is_sync_running(db):
         return {"status": "already_running"}
+
+    now_utc = datetime.now(timezone.utc)
+    refresh_row = db.query(ScraperCache).filter(ScraperCache.cache_key == MANUAL_REFRESH_KEY).first()
+    if refresh_row and refresh_row.updated_at:
+        last_dt = (
+            refresh_row.updated_at.replace(tzinfo=timezone.utc)
+            if refresh_row.updated_at.tzinfo is None
+            else refresh_row.updated_at
+        )
+        elapsed_sec = (now_utc - last_dt).total_seconds()
+        if elapsed_sec < MANUAL_REFRESH_COOLDOWN_SEC:
+            retry_after = max(1, math.ceil(MANUAL_REFRESH_COOLDOWN_SEC - elapsed_sec))
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "status": "cooldown",
+                    "retry_after_sec": retry_after,
+                    "detail": f"Refresh cooldown active. Retry after {retry_after}s",
+                },
+            )
+
+    payload_json = json.dumps({"refreshed_at": now_utc.isoformat()})
+    if refresh_row:
+        refresh_row.payload_json = payload_json
+        refresh_row.updated_at = now_utc
+    else:
+        db.add(ScraperCache(cache_key=MANUAL_REFRESH_KEY, payload_json=payload_json, updated_at=now_utc))
+    db.commit()
 
     background_tasks.add_task(run_sync_pipeline, skip_odds_api=skip_odds_api)
     return {"status": "started", "retry_after_sec": MANUAL_REFRESH_COOLDOWN_SEC}

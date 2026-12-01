@@ -4,6 +4,7 @@ import hashlib
 import html
 import json
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -124,6 +125,15 @@ def _inline_link_markup(label: str = "Fikstra'da İncele", path: str = "") -> di
     return {"inline_keyboard": [[{"text": label, "url": url}]]}
 
 
+def _mask_bot_token(text: Any) -> str:
+    s = str(text or "")
+    s = re.sub(r"/bot[^/\s]+/", "/bot***REDACTED***/", s)
+    token = (settings.telegram_bot_token or "").strip()
+    if token:
+        s = s.replace(token, "***REDACTED***")
+    return s
+
+
 def _tg_call(method: str, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
     token = (settings.telegram_bot_token or "").strip()
     if not token:
@@ -141,13 +151,18 @@ def _tg_call(method: str, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
             raise TelegramRateLimitError(retry_after=retry_after)
         data = resp.json()
         if not resp.is_success or not data.get("ok"):
-            logger.warning("Telegram %s failed (%s): %s", method, resp.status_code, data.get("description", resp.text))
+            logger.warning(
+                "Telegram %s failed (%s): %s",
+                method,
+                resp.status_code,
+                _mask_bot_token(data.get("description", resp.text)),
+            )
             return None
         return data.get("result")
     except TelegramRateLimitError:
         raise
     except Exception as exc:
-        logger.warning("Telegram %s exception: %s", method, exc)
+        logger.warning("Telegram %s exception: %s", method, _mask_bot_token(exc))
         return None
 
 

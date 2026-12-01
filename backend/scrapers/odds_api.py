@@ -13,6 +13,7 @@ from utils.team_matcher import find_best_external_match
 
 ODDS_API_BASE = "https://api.the-odds-api.com/v4/sports"
 ODDS_CACHE_TTL_HOURS = 12.0
+ODDS_ERROR_COOLDOWN_HOURS = 6.0
 MIN_REMAINING_CREDITS = 30
 ACTIVE_WINDOW_HOURS = 24
 
@@ -144,10 +145,29 @@ def _extract_sharp_odds(event: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _record_sport_key_cooldown(db: Session, sport_key: str, reason: str, now: datetime) -> None:
+    try:
+        db.rollback()
+    except Exception:
+        pass
+    try:
+        set_cached_json(
+            db,
+            f"odds_api:error_cooldown:{sport_key}",
+            {"reason": reason, "at": now.isoformat()},
+        )
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
 def sync_the_odds_api(db: Session) -> dict[str, Any]:
     """
-    Fetch Pinnacle / EU sharp odds for active Major & UEFA leagues within 36h.
-    Protected by 6h DB cache per sport_key and x-requests-remaining <= 30 lock.
+    Fetch Pinnacle / EU sharp odds for active Major & UEFA leagues within 24h.
+    Protected by 12h DB cache per sport_key and x-requests-remaining <= 30 lock.
     """
     api_key = (settings.the_odds_api_key or "").strip()
     if not api_key:
@@ -192,9 +212,14 @@ def sync_the_odds_api(db: Session) -> dict[str, Any]:
         if remaining_credits is not None and remaining_credits <= MIN_REMAINING_CREDITS:
             probed = get_cached_json(db, QUOTA_PROBE_CACHE_KEY, ttl_hours=24.0)
             if probed is None:
+                # Always record 24h probe timestamp even if the probe request times out or errors
+                try:
+                    set_cached_json(db, QUOTA_PROBE_CACHE_KEY, {"probed_at": now.isoformat()})
+                    db.commit()
+                except Exception:
+                    db.rollback()
                 try:
                     probe_resp = client.get(ODDS_API_BASE, params={"apiKey": api_key})
-                    set_cached_json(db, QUOTA_PROBE_CACHE_KEY, {"probed_at": now.isoformat()})
                     rem_hdr = probe_resp.headers.get("x-requests-remaining")
                     used_hdr = probe_resp.headers.get("x-requests-used")
                     if rem_hdr is not None:
@@ -204,9 +229,9 @@ def sync_the_odds_api(db: Session) -> dict[str, Any]:
                             REMAINING_CACHE_KEY,
                             {"remaining": remaining_credits, "used": used_hdr},
                         )
-                    db.commit()
+                        db.commit()
                 except Exception:
-                    pass
+                    db.rollback()
 
         for sk in sorted(sport_keys_needed):
             cache_key = f"odds_api:v1:{sk}"
@@ -214,6 +239,9 @@ def sync_the_odds_api(db: Session) -> dict[str, Any]:
             if isinstance(cached_events, list):
                 events_by_sport[sk] = cached_events
                 cache_hits += 1
+                continue
+
+            if get_cached_json(db, f"odds_api:error_cooldown:{sk}", ttl_hours=ODDS_ERROR_COOLDOWN_HOURS) is not None:
                 continue
 
             if remaining_credits is not None and remaining_credits <= MIN_REMAINING_CREDITS:
@@ -230,28 +258,46 @@ def sync_the_odds_api(db: Session) -> dict[str, Any]:
                     },
                 )
                 api_calls += 1
-                rem_hdr = resp.headers.get("x-requests-remaining")
-                used_hdr = resp.headers.get("x-requests-used")
-                if rem_hdr is not None:
-                    try:
-                        remaining_credits = int(float(rem_hdr))
-                        set_cached_json(
-                            db,
-                            REMAINING_CACHE_KEY,
-                            {"remaining": remaining_credits, "used": used_hdr},
-                        )
-                    except ValueError:
-                        pass
+            except Exception as exc:
+                _record_sport_key_cooldown(db, sk, f"request_error:{type(exc).__name__}", now)
+                if remaining_credits is None:
+                    break
+                continue
 
-                if resp.status_code == 200:
+            # Persist remaining quota in its own transaction before parsing response JSON
+            rem_hdr = resp.headers.get("x-requests-remaining")
+            used_hdr = resp.headers.get("x-requests-used")
+            quota_readable = False
+            if rem_hdr is not None:
+                try:
+                    remaining_credits = int(float(rem_hdr))
+                    set_cached_json(
+                        db,
+                        REMAINING_CACHE_KEY,
+                        {"remaining": remaining_credits, "used": used_hdr},
+                    )
+                    db.commit()
+                    quota_readable = True
+                except (ValueError, TypeError):
+                    db.rollback()
+
+            # Parse and cache response JSON in a separate transaction
+            if resp.status_code != 200:
+                _record_sport_key_cooldown(db, sk, f"http_{resp.status_code}", now)
+            else:
+                try:
                     data = resp.json()
                     if isinstance(data, list):
                         events_by_sport[sk] = data
                         set_cached_json(db, cache_key, data)
-                db.commit()
-            except Exception:
-                db.rollback()
-                continue
+                        db.commit()
+                    else:
+                        _record_sport_key_cooldown(db, sk, "invalid_json_type", now)
+                except Exception:
+                    _record_sport_key_cooldown(db, sk, "invalid_json", now)
+
+            if not quota_readable or remaining_credits is None:
+                break
 
     # Build candidate list for team matching
     candidates: list[dict[str, Any]] = []

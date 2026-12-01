@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from sqlalchemy import or_, text
 from sqlalchemy.orm import Session, joinedload
 
-from app.config import settings
+from app.config import settings, verify_cron_secret
 from app.database import SessionLocal, ensure_schema, get_db
 from app.models import Coupon, CouponItem, Match, Prediction, PushSubscription, ScraperCache, SiteAnnouncement, SportotoMatch, SportotoWeek, SyncLog, TelegramDispatch
 from app.routers.api import _enforce_ip_rate_limit, clear_api_cache, router as api_router
@@ -65,19 +65,7 @@ _ALLOWED_PUSH_SUFFIXES = (
 MAX_PUSH_SUBSCRIPTIONS = 500
 
 
-def _verify_cron_secret(x_cron_secret: Optional[str]) -> None:
-    secret = settings.cron_secret or ""
-    is_prod = bool(os.getenv("RENDER") or (not settings.resolved_database_url.startswith("sqlite")))
-    if not secret or (is_prod and secret.startswith("change-me")):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Cron secret not configured",
-        )
-    if not hmac.compare_digest(x_cron_secret or "", secret):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid cron secret",
-        )
+_verify_cron_secret = verify_cron_secret
 
 
 def _is_allowed_push_endpoint(endpoint: str) -> bool:
@@ -819,14 +807,17 @@ def telegram_webhook(
     db: Session = Depends(get_db),
 ):
     secret = (settings.telegram_webhook_secret or "").strip()
-    if secret:
-        if not hmac.compare_digest(x_telegram_bot_api_secret_token or "", secret):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Invalid Telegram webhook secret",
-            )
-    else:
-        logger.warning("TELEGRAM_WEBHOOK_SECRET is not set; accepting webhook without token verification")
+    if not secret:
+        logger.warning("TELEGRAM_WEBHOOK_SECRET is not set; rejecting Telegram webhook")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telegram webhook secret not configured",
+        )
+    if not hmac.compare_digest(x_telegram_bot_api_secret_token or "", secret):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid Telegram webhook secret",
+        )
     if not isinstance(payload, dict) or not payload:
         return {"ok": True, "ignored": True}
     return handle_telegram_webhook(payload, db)
