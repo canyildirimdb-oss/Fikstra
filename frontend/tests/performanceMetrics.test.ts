@@ -64,13 +64,21 @@ test("computeWinStreaks computes longest and current chronological streaks", () 
   assert.equal(res2.currentStreak, 2);
 });
 
-test("computeStrongestMarket finds highest win-rate market from breakdown or archive", () => {
+test("computeStrongestMarket requires min sample 5 when available and skips 1/1 outliers", () => {
   const bestFromArchive = computeStrongestMarket(undefined, SAMPLE_ARCHIVE);
   assert.ok(bestFromArchive);
   assert.equal(bestFromArchive.label, "Gol Alt/Üst");
-  assert.equal(bestFromArchive.winRate, 100);
-  assert.equal(bestFromArchive.won, 3);
   assert.equal(bestFromArchive.total, 3);
+
+  const breakdownWithOutlier = [
+    { label: "KG", won: 1, lost: 0, void: 0, decided: 1, low_sample: true, win_rate: null },
+    { label: "MS", won: 7, lost: 3, void: 0, decided: 10, low_sample: false, win_rate: 70 },
+  ];
+  const bestQualified = computeStrongestMarket(breakdownWithOutlier, SAMPLE_ARCHIVE);
+  assert.ok(bestQualified);
+  assert.equal(bestQualified.label, "MS");
+  assert.equal(bestQualified.winRate, 70);
+  assert.equal(bestQualified.total, 10);
 });
 
 test("computeConfidenceTierBands aligns 60-67 DENGELİ, 68-74 GÜÇLÜ, 75+ ELİT", () => {

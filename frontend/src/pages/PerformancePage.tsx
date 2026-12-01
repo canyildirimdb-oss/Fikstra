@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Award, Clock, Flame, TrendingUp, Trophy } from "lucide-react";
 import {
   Area,
@@ -9,17 +9,16 @@ import {
   YAxis,
 } from "recharts";
 import { api } from "../api/client";
-import type { PerformanceData } from "../types";
+import type { PerformanceArchiveItem, PerformanceData } from "../types";
 import { formatMarketLabel, formatTurkishPossessive } from "../utils/format";
 import { getConfidenceTier } from "../utils/highlightsFilter";
 import {
   computeAverageWinningOdd,
-  computeConfidenceTierBands,
   computeStrongestMarket,
   computeWinStreaks,
-  filterAndPaginateArchive,
   getArchiveStatusCounts,
   getDynamicArchiveMarkets,
+  resolveConfidenceTierBands,
   type ArchiveStatusFilter,
 } from "../utils/performanceMetrics";
 
@@ -42,66 +41,179 @@ function parseDayMonthScore(dateStr: string): number {
   return m * 100 + d;
 }
 
+const ARCHIVE_PAGE_SIZE = 20;
+
 export function PerformancePage({ refreshTrigger, onSelectMatch }: Props) {
   const [data, setData] = useState<PerformanceData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
   const [breakdownTab, setBreakdownTab] = useState<"league" | "market">("league");
   const [statusFilter, setStatusFilter] = useState<ArchiveStatusFilter>("ALL");
   const [marketFilter, setMarketFilter] = useState<string>("ALL");
-  const [visibleLimit, setVisibleLimit] = useState<number>(20);
+  const [archiveItems, setArchiveItems] = useState<PerformanceArchiveItem[]>([]);
+  const [archiveTotal, setArchiveTotal] = useState<number>(0);
+  const [archiveHasMore, setArchiveHasMore] = useState<boolean>(false);
+  const [archiveLoading, setArchiveLoading] = useState<boolean>(false);
+  const archiveAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (data === null) setLoading(true);
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
     api
-      .getPerformance()
-      .then(setData)
-      .finally(() => setLoading(false));
-  }, [refreshTrigger]);
+      .getPerformance(controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setData(res);
+        const totalAll = res.archive_counts?.all ?? res.total_settled ?? res.archive.length;
+        setArchiveItems(res.archive.slice(0, ARCHIVE_PAGE_SIZE));
+        setArchiveTotal(totalAll);
+        setArchiveHasMore(totalAll > ARCHIVE_PAGE_SIZE);
+        setStatusFilter("ALL");
+        setMarketFilter("ALL");
+      })
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setError("Performans verileri yüklenirken bir sorun oluştu.");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [refreshTrigger, retrySeq]);
+
+  const fetchArchivePage = useCallback(
+    (nextStatus: ArchiveStatusFilter, nextMarket: string, offset: number, append: boolean) => {
+      archiveAbortRef.current?.abort();
+      const controller = new AbortController();
+      archiveAbortRef.current = controller;
+      setArchiveLoading(true);
+      api
+        .getPerformanceArchive(
+          {
+            status: nextStatus.toLowerCase(),
+            market: nextMarket === "ALL" ? "all" : nextMarket,
+            limit: ARCHIVE_PAGE_SIZE,
+            offset,
+          },
+          controller.signal
+        )
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          setArchiveItems((prev) => (append ? [...prev, ...res.items] : res.items));
+          setArchiveTotal(res.total);
+          setArchiveHasMore(res.has_more);
+        })
+        .catch((err: unknown) => {
+          if (err instanceof DOMException && err.name === "AbortError") return;
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setArchiveLoading(false);
+        });
+    },
+    []
+  );
+
+  useEffect(() => () => archiveAbortRef.current?.abort(), []);
 
   const sortedTrend = useMemo(() => {
     if (!data?.trend?.length) return [];
     return [...data.trend]
-      .sort((a, b) => parseDayMonthScore(a.date) - parseDayMonthScore(b.date))
+      .sort((a, b) => {
+        if (a.date_key && b.date_key) {
+          return a.date_key.localeCompare(b.date_key);
+        }
+        return parseDayMonthScore(a.date) - parseDayMonthScore(b.date);
+      })
       .map((t) => ({
         ...t,
-        won: Math.round((t.win_rate / 100) * t.total),
+        date: t.label || t.date,
+        won: t.won ?? Math.round((t.win_rate / 100) * t.total),
       }));
   }, [data?.trend]);
 
-  const avgWinningOdd = useMemo(
-    () => (data ? computeAverageWinningOdd(data.archive) : null),
-    [data]
-  );
-  const strongestMarket = useMemo(
-    () => (data ? computeStrongestMarket(data.breakdown?.by_market, data.archive) : null),
-    [data]
-  );
-  const streaks = useMemo(
-    () => (data ? computeWinStreaks(data.archive) : { longestStreak: 0, currentStreak: 0 }),
-    [data]
-  );
+  const avgWinningOdd = useMemo(() => {
+    if (!data) return null;
+    if (data.avg_winning_odd !== undefined) return data.avg_winning_odd;
+    return computeAverageWinningOdd(data.archive);
+  }, [data]);
+
+  const strongestMarket = useMemo(() => {
+    if (!data) return null;
+    if (data.strongest_market !== undefined) {
+      return data.strongest_market
+        ? {
+            label: data.strongest_market.label,
+            winRate: data.strongest_market.win_rate,
+            won: data.strongest_market.won,
+            total: data.strongest_market.total,
+          }
+        : null;
+    }
+    return computeStrongestMarket(data.breakdown?.by_market, data.archive);
+  }, [data]);
+
+  const streaks = useMemo(() => {
+    if (!data) return { longestStreak: 0, currentStreak: 0 };
+    if (
+      data.longest_win_streak !== undefined &&
+      data.current_win_streak !== undefined
+    ) {
+      return {
+        longestStreak: data.longest_win_streak,
+        currentStreak: data.current_win_streak,
+      };
+    }
+    return computeWinStreaks(data.archive);
+  }, [data]);
+
   const tierBands = useMemo(
-    () => (data ? computeConfidenceTierBands(data.archive, data.calibration_bands) : []),
+    () => (data ? resolveConfidenceTierBands(data) : []),
     [data]
-  );
-  const statusCounts = useMemo(
-    () => (data ? getArchiveStatusCounts(data.archive) : { all: 0, won: 0, lost: 0 }),
-    [data]
-  );
-  const archiveMarkets = useMemo(
-    () => (data ? getDynamicArchiveMarkets(data.archive) : []),
-    [data]
-  );
-  const paginatedArchive = useMemo(
-    () =>
-      data
-        ? filterAndPaginateArchive(data.archive, statusFilter, marketFilter, visibleLimit)
-        : { filtered: [], visible: [], hasMore: false, remainingCount: 0 },
-    [data, statusFilter, marketFilter, visibleLimit]
   );
 
-  if (loading || !data) {
+  const statusCounts = useMemo(() => {
+    if (!data) return { all: 0, won: 0, lost: 0 };
+    if (data.archive_counts) {
+      return {
+        all: data.archive_counts.all,
+        won: data.archive_counts.won,
+        lost: data.archive_counts.lost,
+      };
+    }
+    return getArchiveStatusCounts(data.archive);
+  }, [data]);
+
+  const archiveMarkets = useMemo(() => {
+    if (!data) return [];
+    if (data.archive_counts?.markets?.length) {
+      return data.archive_counts.markets;
+    }
+    return getDynamicArchiveMarkets(data.archive);
+  }, [data]);
+
+  const remainingArchiveCount = Math.max(0, archiveTotal - archiveItems.length);
+
+  if (loading) {
     return <div className="h-48 rounded-2xl bg-[#131926] border border-[#1F2937] animate-pulse" />;
+  }
+
+  if (error || !data) {
+    return (
+      <div className="p-6 rounded-2xl bg-[#131926] border border-rose-500/30 text-center space-y-3">
+        <p className="text-xs text-rose-300 font-semibold">
+          {error || "Performans verileri yüklenemedi."}
+        </p>
+        <button
+          type="button"
+          onClick={() => setRetrySeq((s) => s + 1)}
+          className="px-4 py-2 rounded-xl bg-[#00FF85] text-[#05080D] text-xs font-extrabold hover:opacity-90 transition-opacity"
+        >
+          Tekrar Dene
+        </button>
+      </div>
+    );
   }
 
   const totalSettledCoupons = (["BANKO", "DENGELI", "SURPRIZ"] as const).reduce(
@@ -128,12 +240,12 @@ export function PerformancePage({ refreshTrigger, onSelectMatch }: Props) {
         </div>
 
         {data.archive.length > 0 && (
-          <div className="flex items-center gap-1.5 flex-wrap max-w-[240px]" aria-label="Son sonuçlar">
-            {data.archive.slice(0, 16).map((row) => (
+          <div className="flex items-center gap-1.5 flex-nowrap shrink-0" aria-label="Son sonuçlar">
+            {data.archive.slice(0, 14).map((row) => (
               <span
                 key={row.prediction_id}
                 title={`${row.home_team} - ${row.away_team}: ${row.status === "WON" ? "Kazandı" : "Kaybetti"}`}
-                className={`w-2.5 h-2.5 rounded-full ${
+                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
                   row.status === "WON"
                     ? "bg-[#00FF85] shadow-[0_0_6px_rgba(0,255,133,0.5)]"
                     : "bg-rose-500/80"
@@ -469,7 +581,7 @@ export function PerformancePage({ refreshTrigger, onSelectMatch }: Props) {
                         type="button"
                         onClick={() => {
                           setStatusFilter(chip.key);
-                          setVisibleLimit(20);
+                          fetchArchivePage(chip.key, marketFilter, 0, false);
                         }}
                         className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold transition-all ${
                           active
@@ -494,7 +606,7 @@ export function PerformancePage({ refreshTrigger, onSelectMatch }: Props) {
                           type="button"
                           onClick={() => {
                             setMarketFilter(m.key);
-                            setVisibleLimit(20);
+                            fetchArchivePage(statusFilter, m.key, 0, false);
                           }}
                           className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold transition-all ${
                             active
@@ -512,13 +624,13 @@ export function PerformancePage({ refreshTrigger, onSelectMatch }: Props) {
               </div>
             </div>
 
-            {paginatedArchive.visible.length === 0 ? (
+            {archiveItems.length === 0 ? (
               <p className="p-6 text-center text-xs text-slate-400">
-                Bu filtreye uyan sonuçlanmış tahmin bulunamadı.
+                {archiveLoading ? "Yükleniyor..." : "Bu filtreye uyan sonuçlanmış tahmin bulunamadı."}
               </p>
             ) : (
               <div className="divide-y divide-[#1F2937]">
-                {paginatedArchive.visible.map((row) => {
+                {archiveItems.map((row) => {
                   const isWon = row.status === "WON";
                   const tier = getConfidenceTier(row.confidence_score);
                   return (
@@ -572,14 +684,19 @@ export function PerformancePage({ refreshTrigger, onSelectMatch }: Props) {
               </div>
             )}
 
-            {paginatedArchive.hasMore && (
+            {archiveHasMore && (
               <div className="p-3 border-t border-[#1F2937] text-center">
                 <button
                   type="button"
-                  onClick={() => setVisibleLimit((prev) => prev + 20)}
-                  className="px-4 py-2 rounded-xl bg-white/[0.04] border border-white/10 hover:border-[#00FF85]/45 text-xs font-bold text-[#00FF85] transition-colors"
+                  disabled={archiveLoading}
+                  onClick={() =>
+                    fetchArchivePage(statusFilter, marketFilter, archiveItems.length, true)
+                  }
+                  className="px-4 py-2 rounded-xl bg-white/[0.04] border border-white/10 hover:border-[#00FF85]/45 text-xs font-bold text-[#00FF85] transition-colors disabled:opacity-50"
                 >
-                  Daha Fazla Göster (+{Math.min(20, paginatedArchive.remainingCount)})
+                  {archiveLoading
+                    ? "Yükleniyor..."
+                    : `Daha Fazla Göster (+${Math.min(ARCHIVE_PAGE_SIZE, remainingArchiveCount)})`}
                 </button>
               </div>
             )}

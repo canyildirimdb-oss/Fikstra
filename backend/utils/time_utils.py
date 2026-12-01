@@ -21,6 +21,16 @@ def to_tr_datetime(dt: datetime) -> datetime:
     return dt.astimezone(TR_TZ)
 
 
+def to_utc_iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat()
+
+
 def is_tr_today_or_next_24h(start_time_utc: datetime) -> bool:
     now_utc = datetime.now(timezone.utc)
     if start_time_utc.tzinfo is None:

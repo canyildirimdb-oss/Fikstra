@@ -301,32 +301,69 @@ export interface PulseData {
   is_community_favorite: boolean;
 }
 
+export interface PerformanceArchiveItem {
+  prediction_id: number;
+  match_id: number;
+  league: string;
+  home_team: string;
+  away_team: string;
+  home_score: number | null;
+  away_score: number | null;
+  market_key: string;
+  selection_key: string;
+  iddaa_odd: number;
+  confidence_score: number;
+  status: string;
+  start_date_tr?: string | null;
+  start_time_utc?: string | null;
+  settled_at?: string | null;
+}
+
+export interface PerformanceArchiveCounts {
+  all: number;
+  won: number;
+  lost: number;
+  markets: { key: string; label: string; count: number }[];
+}
+
+export interface PerformanceArchiveResponse {
+  items: PerformanceArchiveItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  counts: PerformanceArchiveCounts;
+}
+
 export interface PerformanceData {
   overall_win_rate: number | null;
   won_count: number;
   lost_count: number;
   total_settled: number;
   avg_clv_pct: number | null;
+  avg_winning_odd?: number | null;
+  longest_win_streak?: number;
+  current_win_streak?: number;
+  strongest_market?: {
+    label: string;
+    win_rate: number;
+    won: number;
+    total: number;
+  } | null;
+  confidence_tiers?: {
+    key: string;
+    label: string;
+    range_label: string;
+    total: number;
+    won: number;
+    win_rate: number | null;
+  }[];
+  archive_counts?: PerformanceArchiveCounts;
   brier_score: number | null;
   calibration_bands: { band: string; total: number; won: number; win_rate: number | null }[];
-  trend: { date: string; win_rate: number; total: number }[];
+  trend: { date_key?: string; date: string; label?: string; win_rate: number; won?: number; total: number }[];
   coupon_tiers: Record<string, { total: number; won: number; win_rate: number | null }>;
-  archive: {
-    prediction_id: number;
-    match_id: number;
-    league: string;
-    home_team: string;
-    away_team: string;
-    home_score: number | null;
-    away_score: number | null;
-    market_key: string;
-    selection_key: string;
-    iddaa_odd: number;
-    confidence_score: number;
-    status: string;
-    start_date_tr?: string | null;
-    settled_at?: string | null;
-  }[];
+  archive: PerformanceArchiveItem[];
   breakdown?: PerformanceBreakdown;
   virtual_bankroll?: VirtualBankroll;
 }

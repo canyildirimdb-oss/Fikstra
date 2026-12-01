@@ -53,11 +53,16 @@ export function computeStrongestMarket(
   if (breakdownMarkets && breakdownMarkets.length > 0) {
     const valid = breakdownMarkets.filter((r) => r.decided > 0);
     if (valid.length > 0) {
-      const sorted = [...valid].sort((a, b) => {
-        const ra = a.win_rate ?? Math.round((a.won / a.decided) * 100);
-        const rb = b.win_rate ?? Math.round((b.won / b.decided) * 100);
-        if (rb !== ra) return rb - ra;
-        return b.decided - a.decided;
+      const qualified = valid.filter((r) => r.decided >= 5);
+      const pool = qualified.length > 0 ? qualified : valid;
+      const sorted = [...pool].sort((a, b) => {
+        if (qualified.length > 0) {
+          const ra = a.win_rate ?? Math.round((a.won / a.decided) * 100);
+          const rb = b.win_rate ?? Math.round((b.won / b.decided) * 100);
+          if (rb !== ra) return rb - ra;
+        }
+        if (b.decided !== a.decided) return b.decided - a.decided;
+        return b.won - a.won;
       });
       const best = sorted[0];
       const rate = best.win_rate ?? Math.round((best.won / best.decided) * 100);
@@ -87,11 +92,21 @@ export function computeStrongestMarket(
     won: st.won,
     total: st.total,
   }));
-  list.sort((a, b) => b.winRate - a.winRate || b.total - a.total);
-  return list[0];
+  const qualified = list.filter((x) => x.total >= 5);
+  const pool = qualified.length > 0 ? qualified : list;
+  pool.sort((a, b) =>
+    qualified.length > 0
+      ? b.winRate - a.winRate || b.total - a.total
+      : b.total - a.total || b.won - a.won
+  );
+  return pool[0];
 }
 
 function getChronologicalKey(item: ArchiveItem): number {
+  if (item.start_time_utc) {
+    const ms = Date.parse(item.start_time_utc);
+    if (!Number.isNaN(ms)) return ms;
+  }
   if (item.settled_at) {
     const ms = Date.parse(item.settled_at);
     if (!Number.isNaN(ms)) return ms;
@@ -106,7 +121,9 @@ export function computeWinStreaks(archive: ArchiveItem[]): {
   const decided = archive.filter((it) => it.status === "WON" || it.status === "LOST");
   if (decided.length === 0) return { longestStreak: 0, currentStreak: 0 };
 
-  const ordered = [...decided].sort((a, b) => getChronologicalKey(a) - getChronologicalKey(b));
+  const ordered = [...decided].sort(
+    (a, b) => getChronologicalKey(a) - getChronologicalKey(b) || a.prediction_id - b.prediction_id
+  );
   let longest = 0;
   let running = 0;
   for (const item of ordered) {
@@ -118,6 +135,28 @@ export function computeWinStreaks(archive: ArchiveItem[]): {
     }
   }
   return { longestStreak: longest, currentStreak: running };
+}
+
+export function resolveConfidenceTierBands(
+  data: PerformanceData
+): ConfidenceBandSummary[] {
+  if (data.confidence_tiers && data.confidence_tiers.length > 0) {
+    const badgeByKey: Record<string, string> = {
+      DENGELI: BAND_BADGE_CLS.DENGELI,
+      GUCLU: BAND_BADGE_CLS.GUCLU,
+      ELIT: BAND_BADGE_CLS.ELIT,
+    };
+    return data.confidence_tiers.map((t) => ({
+      key: t.key,
+      label: t.label,
+      rangeLabel: t.range_label,
+      total: t.total,
+      won: t.won,
+      winRate: t.win_rate,
+      badgeCls: badgeByKey[t.key] ?? BAND_BADGE_CLS.DENGELI,
+    }));
+  }
+  return computeConfidenceTierBands(data.archive, data.calibration_bands);
 }
 
 export function computeConfidenceTierBands(

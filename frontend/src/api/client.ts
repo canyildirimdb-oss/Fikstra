@@ -4,6 +4,7 @@ import type {
   DashboardSummary,
   MatchDetail,
   NotificationItem,
+  PerformanceArchiveResponse,
   PerformanceBreakdown,
   PerformanceData,
   PredictionItem,
@@ -88,7 +89,23 @@ export const api = {
 
   getCouponHistory: () => requestJson<{ coupons: CouponData[] }>("/api/coupons/history"),
 
-  getPerformance: () => requestJson<PerformanceData>("/api/performance"),
+  getPerformance: (signal?: AbortSignal) =>
+    requestJson<PerformanceData>("/api/performance", signal ? { signal } : undefined),
+
+  getPerformanceArchive: (
+    params: { status?: string; market?: string; limit?: number; offset?: number },
+    signal?: AbortSignal
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.status) qs.set("status", params.status);
+    if (params.market) qs.set("market", params.market);
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.offset !== undefined) qs.set("offset", String(params.offset));
+    return requestJson<PerformanceArchiveResponse>(
+      `/api/performance/archive?${qs.toString()}`,
+      signal ? { signal } : undefined
+    );
+  },
 
   getPerformanceBreakdown: () =>
     requestJson<PerformanceBreakdown>("/api/performance/breakdown"),

@@ -39,7 +39,7 @@ from services.analyzer import MAX_HIGHLIGHT_ODD, MIN_ODD_RULE
 from services.coupons import extract_leg_probability
 from services.sync import is_sync_running, run_sync_pipeline
 from utils.formatting import format_league_name_tr, format_pick_tr
-from utils.time_utils import is_tr_same_day, is_tr_today_or_next_24h, to_tr_datetime, tr_now, tr_today_str
+from utils.time_utils import is_tr_same_day, is_tr_today_or_next_24h, to_tr_datetime, to_utc_iso, tr_now, tr_today_str
 
 router = APIRouter(prefix="/api", tags=["api"])
 
@@ -185,7 +185,7 @@ def _build_match_detail_ctx(db: Session, m: Match, top_pred: Optional[Prediction
 def _match_time_info(dt_utc: datetime) -> dict:
     tr_dt = to_tr_datetime(dt_utc)
     return {
-        "start_time_utc": dt_utc.isoformat(),
+        "start_time_utc": to_utc_iso(dt_utc),
         "start_time_tr": tr_dt.strftime("%H:%M"),
         "start_date_tr": tr_dt.strftime("%d.%m"),
         "is_today_24h": is_tr_today_or_next_24h(dt_utc),
@@ -220,18 +220,23 @@ def _get_official_settled_predictions(
         )
     )
     if order_asc:
-        q = q.order_by(Match.start_time_utc.asc(), Prediction.settled_at.asc())
+        q = q.order_by(Match.start_time_utc.asc(), Prediction.id.asc())
     else:
-        q = q.order_by(Prediction.settled_at.desc(), Prediction.confidence_score.desc())
+        q = q.order_by(Match.start_time_utc.desc(), Prediction.id.desc())
 
-    seen_matches: set[int] = set()
-    out: list[Prediction] = []
-    for p in q.all():
-        if p.match_id in seen_matches or not p.match:
-            continue
-        seen_matches.add(p.match_id)
-        out.append(p)
-    return out
+    all_rows = [p for p in q.all() if p.match]
+    # Always prioritize decided (WON/LOST) over VOID when deduplicating per match
+    # so VOID rows never shadow official WON/LOST picks across KPIs and Karne.
+    best_by_match: dict[int, Prediction] = {}
+    ordered_match_ids: list[int] = []
+    for p in all_rows:
+        if p.match_id not in best_by_match:
+            best_by_match[p.match_id] = p
+            ordered_match_ids.append(p.match_id)
+        elif best_by_match[p.match_id].status == "VOID" and p.status in ("WON", "LOST"):
+            best_by_match[p.match_id] = p
+
+    return [best_by_match[mid] for mid in ordered_match_ids]
 
 
 @router.get("/dashboard/summary")
@@ -524,10 +529,12 @@ def get_match_detail(
     for h in hist_rows:
         if h.market_key != target_mkt or h.selection_key != target_sel:
             continue
-        t_lbl = to_tr_datetime(h.recorded_at).strftime("%H:%M")
-        if t_lbl not in hist_by_time:
-            hist_by_time[t_lbl] = {"time": t_lbl}
-        hist_by_time[t_lbl][h.selection_key] = h.iddaa_odd
+        tr_rec = to_tr_datetime(h.recorded_at)
+        t_key = tr_rec.strftime("%Y-%m-%d %H:%M")
+        t_lbl = tr_rec.strftime("%H:%M")
+        if t_key not in hist_by_time:
+            hist_by_time[t_key] = {"time": t_lbl, "time_key": t_key}
+        hist_by_time[t_key][h.selection_key] = h.iddaa_odd
 
     return {
         "match_id": m.id,
@@ -814,6 +821,101 @@ def get_coupons_history(db: Session = Depends(get_db)):
     return _cache_set("coupons_history", {"coupons": _query_coupon_history(db, days=14)})
 
 
+def _archive_market_group(market_key: str) -> str:
+    mk = (market_key or "").upper()
+    if mk in ("AU_15", "AU_25", "AU_35") or mk.startswith("AU_"):
+        return "Gol Alt/Üst"
+    if mk == "MS":
+        return "MS"
+    if mk == "CS":
+        return "ÇŞ"
+    if mk == "KG":
+        return "KG"
+    return mk or "Diğer"
+
+
+def _matches_archive_market_filter(market_key: str, market_filter: str) -> bool:
+    mf = (market_filter or "all").strip().lower()
+    if not mf or mf == "all":
+        return True
+    mk = (market_key or "").upper()
+    grp = _archive_market_group(mk).lower()
+    if mf == "ms":
+        return mk == "MS"
+    if mf in ("ou", "au", "gol alt/üst", "gol alt/ust"):
+        return mk.startswith("AU_")
+    if mf in ("btts", "kg"):
+        return mk == "KG"
+    if mf in ("dc", "cs", "çş"):
+        return mk == "CS"
+    return grp == mf
+
+
+def _compute_archive_counts(settled: list[Prediction]) -> dict[str, Any]:
+    won_cnt = sum(1 for p in settled if p.status == "WON")
+    total_cnt = len(settled)
+    mkt_counts: dict[str, int] = defaultdict(int)
+    for p in settled:
+        mkt_counts[_archive_market_group(p.market_key)] += 1
+    markets = [
+        {"key": k, "label": k, "count": cnt}
+        for k, cnt in sorted(mkt_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    return {
+        "all": total_cnt,
+        "won": won_cnt,
+        "lost": total_cnt - won_cnt,
+        "markets": [{"key": "ALL", "label": "Tümü", "count": total_cnt}, *markets],
+    }
+
+
+def _serialize_archive_item(p: Prediction) -> dict[str, Any]:
+    start_dt = p.match.start_time_utc if p.match else None
+    return {
+        "prediction_id": p.id,
+        "match_id": p.match_id,
+        "league": format_league_name_tr(p.match.league),
+        "home_team": p.match.home_team,
+        "away_team": p.match.away_team,
+        "home_score": p.match.home_score,
+        "away_score": p.match.away_score,
+        "market_key": p.market_key,
+        "selection_key": p.selection_key,
+        "iddaa_odd": p.published_odd if p.published_odd is not None else p.iddaa_odd,
+        "confidence_score": p.published_confidence if p.published_confidence is not None else p.confidence_score,
+        "status": p.status,
+        "start_date_tr": to_tr_datetime(start_dt).strftime("%d.%m") if start_dt else None,
+        "start_time_utc": to_utc_iso(start_dt),
+        "settled_at": to_utc_iso(p.settled_at),
+    }
+
+
+def _select_strongest_market(by_market: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    valid = [r for r in by_market if r.get("decided", 0) > 0]
+    if not valid:
+        return None
+    qualified = [r for r in valid if r.get("decided", 0) >= 5]
+    if qualified:
+        best = max(
+            qualified,
+            key=lambda r: (
+                float(r["win_rate"]) if r.get("win_rate") is not None else (r["won"] / r["decided"]) * 100.0,
+                r["decided"],
+                r["won"],
+            ),
+        )
+        rate = best["win_rate"] if best.get("win_rate") is not None else round((best["won"] / best["decided"]) * 100.0, 1)
+    else:
+        best = max(valid, key=lambda r: (r["decided"], r["won"]))
+        rate = round((best["won"] / best["decided"]) * 100.0, 1)
+    return {
+        "label": best["label"],
+        "win_rate": round(float(rate)),
+        "won": best["won"],
+        "total": best["decided"],
+    }
+
+
 @router.get("/performance")
 def get_performance(db: Session = Depends(get_db)):
     cached = _cache_get("performance")
@@ -825,23 +927,29 @@ def get_performance(db: Session = Depends(get_db)):
     total = len(settled)
     win_rate = round((won / total) * 100.0, 1) if total else None
 
-    # Daily trend for Recharts (grouped by Europe/Istanbul kickoff date)
-    by_day: dict[str, dict[str, int]] = defaultdict(lambda: {"won": 0, "total": 0})
+    # Daily trend grouped by YYYY-MM-DD (Europe/Istanbul) so Dec -> Jan never collides or sorts backward
+    by_day: dict[str, dict[str, Any]] = {}
     for p in settled:
         dt_ref = (p.match.start_time_utc if p.match and p.match.start_time_utc else None) or p.settled_at
         if dt_ref:
-            d_key = to_tr_datetime(dt_ref).strftime("%d.%m")
-            by_day[d_key]["total"] += 1
+            tr_dt = to_tr_datetime(dt_ref)
+            d_key = tr_dt.strftime("%Y-%m-%d")
+            d_lbl = tr_dt.strftime("%d.%m")
+            bucket = by_day.setdefault(d_key, {"label": d_lbl, "won": 0, "total": 0})
+            bucket["total"] += 1
             if p.status == "WON":
-                by_day[d_key]["won"] += 1
+                bucket["won"] += 1
 
     trend = [
         {
-            "date": d,
+            "date_key": d_key,
+            "date": vals["label"],
+            "label": vals["label"],
             "win_rate": round((vals["won"] / vals["total"]) * 100.0, 1),
+            "won": vals["won"],
             "total": vals["total"],
         }
-        for d, vals in by_day.items()
+        for d_key, vals in sorted(by_day.items(), key=lambda kv: kv[0])
     ]
 
     # Coupon tier stats
@@ -855,14 +963,20 @@ def get_performance(db: Session = Depends(get_db)):
             "win_rate": round((c_won / len(cs)) * 100.0, 1) if cs else None,
         }
 
-    # CLV, Brier Score, and Confidence Band Calibration (prefer write-once published_* snapshots)
+    # CLV, Brier Score, Confidence Tiers (60-67, 68-74, 75+), and Calibration Bands
     clv_vals: list[float] = []
+    won_odds: list[float] = []
     for p in settled:
         if p.published_odd is not None and p.closing_odd and p.closing_odd > 1.0:
             clv_vals.append(round(((p.published_odd / p.closing_odd) - 1.0) * 100.0, 2))
         elif p.clv_pct is not None:
             clv_vals.append(p.clv_pct)
+        if p.status == "WON":
+            eff_odd = float(p.published_odd if p.published_odd is not None else p.iddaa_odd)
+            if eff_odd > 0:
+                won_odds.append(eff_odd)
     avg_clv_pct = round(sum(clv_vals) / len(clv_vals), 2) if clv_vals else None
+    avg_winning_odd = round(sum(won_odds) / len(won_odds), 2) if won_odds else None
 
     brier_terms = []
     bands = {
@@ -870,6 +984,11 @@ def get_performance(db: Session = Depends(get_db)):
         "70-79": {"min": 70, "max": 79, "won": 0, "total": 0},
         "80+": {"min": 80, "max": 100, "won": 0, "total": 0},
     }
+    tier_band_defs = [
+        {"key": "DENGELI", "label": "DENGELİ", "range_label": "60–67", "min": 60.0, "max": 68.0, "won": 0, "total": 0},
+        {"key": "GUCLU", "label": "GÜÇLÜ", "range_label": "68–74", "min": 68.0, "max": 75.0, "won": 0, "total": 0},
+        {"key": "ELIT", "label": "ELİT", "range_label": "75+", "min": 75.0, "max": 1000.0, "won": 0, "total": 0},
+    ]
     for p in settled:
         outcome = 1.0 if p.status == "WON" else 0.0
         if p.published_prob is not None:
@@ -881,13 +1000,20 @@ def get_performance(db: Session = Depends(get_db)):
                 prob = float(prob_pct) / 100.0
                 brier_terms.append((prob - outcome) ** 2)
 
-        eff_conf = p.published_confidence if p.published_confidence is not None else p.confidence_score
-        rounded_conf = int(round(float(eff_conf)))
+        eff_conf_f = float(p.published_confidence if p.published_confidence is not None else p.confidence_score)
+        rounded_conf = int(round(eff_conf_f))
         for b_cfg in bands.values():
             if b_cfg["min"] <= rounded_conf <= b_cfg["max"]:
                 b_cfg["total"] += 1
                 if p.status == "WON":
                     b_cfg["won"] += 1
+
+        for tb in tier_band_defs:
+            if tb["min"] <= eff_conf_f < tb["max"]:
+                tb["total"] += 1
+                if p.status == "WON":
+                    tb["won"] += 1
+                break
 
     brier_score = round(sum(brier_terms) / len(brier_terms), 4) if brier_terms else None
     calibration_bands = [
@@ -899,28 +1025,34 @@ def get_performance(db: Session = Depends(get_db)):
         }
         for b_name, b_cfg in bands.items()
     ]
-
-    archive = [
+    confidence_tiers = [
         {
-            "prediction_id": p.id,
-            "match_id": p.match_id,
-            "league": format_league_name_tr(p.match.league),
-            "home_team": p.match.home_team,
-            "away_team": p.match.away_team,
-            "home_score": p.match.home_score,
-            "away_score": p.match.away_score,
-            "market_key": p.market_key,
-            "selection_key": p.selection_key,
-            "iddaa_odd": p.published_odd if p.published_odd is not None else p.iddaa_odd,
-            "confidence_score": p.published_confidence if p.published_confidence is not None else p.confidence_score,
-            "status": p.status,
-            "start_date_tr": to_tr_datetime(p.match.start_time_utc).strftime("%d.%m") if p.match and p.match.start_time_utc else None,
-            "settled_at": p.settled_at.isoformat() if p.settled_at else None,
+            "key": tb["key"],
+            "label": tb["label"],
+            "range_label": tb["range_label"],
+            "total": tb["total"],
+            "won": tb["won"],
+            "win_rate": round((tb["won"] / tb["total"]) * 100.0) if tb["total"] else None,
         }
-        for p in settled[:50]
+        for tb in tier_band_defs
     ]
 
+    # Deterministic win streaks over full history (Match.start_time_utc ASC, Prediction.id ASC)
+    longest_win_streak = 0
+    current_win_streak = 0
+    for p in reversed(settled):
+        if p.status == "WON":
+            current_win_streak += 1
+            if current_win_streak > longest_win_streak:
+                longest_win_streak = current_win_streak
+        else:
+            current_win_streak = 0
+
+    archive = [_serialize_archive_item(p) for p in settled[:50]]
+    archive_counts = _compute_archive_counts(settled)
+
     breakdown = _compute_performance_breakdown(db)
+    strongest_market = _select_strongest_market(breakdown.get("by_market", []))
     virtual_bankroll = _compute_virtual_bankroll(db)
 
     return _cache_set(
@@ -931,6 +1063,12 @@ def get_performance(db: Session = Depends(get_db)):
             "lost_count": total - won,
             "total_settled": total,
             "avg_clv_pct": avg_clv_pct,
+            "avg_winning_odd": avg_winning_odd,
+            "longest_win_streak": longest_win_streak,
+            "current_win_streak": current_win_streak,
+            "strongest_market": strongest_market,
+            "confidence_tiers": confidence_tiers,
+            "archive_counts": archive_counts,
             "brier_score": brier_score,
             "calibration_bands": calibration_bands,
             "trend": trend,
@@ -940,6 +1078,37 @@ def get_performance(db: Session = Depends(get_db)):
             "virtual_bankroll": virtual_bankroll,
         },
     )
+
+
+@router.get("/performance/archive")
+def get_performance_archive(
+    status: str = Query(default="all"),
+    market: str = Query(default="all"),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    settled = _get_official_settled_predictions(db, include_void=False, order_asc=False)
+    counts = _compute_archive_counts(settled)
+
+    st_norm = (status or "all").strip().upper()
+    filtered = [
+        p
+        for p in settled
+        if (st_norm == "ALL" or p.status == st_norm)
+        and _matches_archive_market_filter(p.market_key, market)
+    ]
+    total_filtered = len(filtered)
+    page_rows = filtered[offset : offset + limit]
+    items = [_serialize_archive_item(p) for p in page_rows]
+    return {
+        "items": items,
+        "total": total_filtered,
+        "limit": limit,
+        "offset": offset,
+        "has_more": (offset + len(items)) < total_filtered,
+        "counts": counts,
+    }
 
 
 def _compute_virtual_bankroll(db: Session) -> dict[str, Any]:
@@ -966,7 +1135,7 @@ def _compute_virtual_bankroll(db: Session) -> dict[str, Any]:
     cumulative = 0.0
     peak = 0.0
     max_dd = 0.0
-    series_by_day: dict[str, float] = {}
+    series_by_day: dict[str, dict[str, Any]] = {}
     for p in ordered:
         if p.status == "VOID":
             delta = 0.0
@@ -983,8 +1152,10 @@ def _compute_virtual_bankroll(db: Session) -> dict[str, Any]:
             max_dd = dd
         dt_ref = (p.match.start_time_utc if p.match and p.match.start_time_utc else None) or p.settled_at
         if dt_ref:
-            day_lbl = to_tr_datetime(dt_ref).strftime("%d.%m")
-            series_by_day[day_lbl] = round(cumulative, 2)
+            tr_dt = to_tr_datetime(dt_ref)
+            day_key = tr_dt.strftime("%Y-%m-%d")
+            day_lbl = tr_dt.strftime("%d.%m")
+            series_by_day[day_key] = {"label": day_lbl, "cumulative_profit": round(cumulative, 2)}
 
     total_staked = decided_count * unit_stake
     roi_pct = round((cumulative / total_staked) * 100.0, 1) if total_staked > 0 else 0.0
@@ -997,7 +1168,10 @@ def _compute_virtual_bankroll(db: Session) -> dict[str, Any]:
         "roi_pct": roi_pct,
         "peak_profit": round(peak, 2),
         "max_drawdown": round(max_dd, 2),
-        "series": [{"date": d, "cumulative_profit": val} for d, val in series_by_day.items()],
+        "series": [
+            {"date_key": d_key, "date": val["label"], "label": val["label"], "cumulative_profit": val["cumulative_profit"]}
+            for d_key, val in sorted(series_by_day.items(), key=lambda kv: kv[0])
+        ],
     }
 
 
