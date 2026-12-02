@@ -150,10 +150,18 @@ def extract_regular_time_score(
     }
 
 
+class FetchResultList(list):
+    """List subclass that carries transient upstream fetch error status."""
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.had_error: bool = False
+
+
 def fetch_espn_events_for_dates(dates_yyyymmdd: list[str], timeout: float = 15.0) -> list[dict[str, Any]]:
     """Fetch upcoming, live, and recent soccer fixtures from ESPN public API."""
     seen_ids: set[str] = set()
-    results: list[dict[str, Any]] = []
+    results = FetchResultList()
 
     with httpx.Client(timeout=timeout, headers={"User-Agent": "Mozilla/5.0"}) as client:
         for d_str in dates_yyyymmdd:
@@ -162,9 +170,11 @@ def fetch_espn_events_for_dates(dates_yyyymmdd: list[str], timeout: float = 15.0
                 try:
                     resp = client.get(url)
                     if resp.status_code != 200:
+                        results.had_error = True
                         continue
                     data = resp.json()
                 except Exception:
+                    results.had_error = True
                     continue
 
                 leagues_meta = data.get("leagues") or []
@@ -243,31 +253,31 @@ def fetch_espn_events_for_dates(dates_yyyymmdd: list[str], timeout: float = 15.0
     return results
 
 
-def fetch_espn_event_by_id(espn_id: str, timeout: float = 8.0) -> Optional[dict[str, Any]]:
-    """Fetch a single match's live/final 90-minute status directly by its ESPN event ID."""
+def fetch_espn_event_by_id_checked(espn_id: str, timeout: float = 8.0) -> tuple[Optional[dict[str, Any]], bool]:
+    """Fetch a single match's live/final 90-minute status directly by ESPN ID, returning (event, had_error)."""
     eid = str(espn_id or "").strip()
     if not eid:
-        return None
+        return None, False
     url = f"{ESPN_BASE}/all/summary?event={eid}"
     try:
         with httpx.Client(timeout=timeout, headers={"User-Agent": "Mozilla/5.0"}) as client:
             resp = client.get(url)
             if resp.status_code != 200:
-                return None
+                return None, True
             data = resp.json()
     except Exception:
-        return None
+        return None, True
 
     header = data.get("header") or {}
     comps = header.get("competitions") or []
     if not comps:
-        return None
+        return None, False
     comp = comps[0]
     competitors = comp.get("competitors") or []
     home_comp = next((c for c in competitors if c.get("homeAway") == "home"), None)
     away_comp = next((c for c in competitors if c.get("homeAway") == "away"), None)
     if not home_comp or not away_comp:
-        return None
+        return None, False
 
     raw_date = comp.get("date") or header.get("date") or ""
     try:
@@ -307,13 +317,19 @@ def fetch_espn_event_by_id(espn_id: str, timeout: float = 8.0) -> Optional[dict[
         "home_score": home_score,
         "away_score": away_score,
         **rt_info,
-    }
+    }, False
+
+
+def fetch_espn_event_by_id(espn_id: str, timeout: float = 8.0) -> Optional[dict[str, Any]]:
+    """Fetch a single match's live/final 90-minute status directly by its ESPN event ID."""
+    ev, _ = fetch_espn_event_by_id_checked(espn_id, timeout=timeout)
+    return ev
 
 
 def fetch_fotmob_matches_for_dates(dates_yyyymmdd: list[str], timeout: float = 10.0) -> list[dict[str, Any]]:
     """Lightweight FotMob date-based matches fallback (0 Odds API credits)."""
     seen_ids: set[str] = set()
-    results: list[dict[str, Any]] = []
+    results = FetchResultList()
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
     with httpx.Client(timeout=timeout, headers=headers) as client:
@@ -321,9 +337,11 @@ def fetch_fotmob_matches_for_dates(dates_yyyymmdd: list[str], timeout: float = 1
             try:
                 resp = client.get(f"https://www.fotmob.com/api/data/matches?date={d_str}")
                 if resp.status_code != 200:
+                    results.had_error = True
                     continue
                 leagues = resp.json().get("leagues") or []
             except Exception:
+                results.had_error = True
                 continue
 
             for lg in leagues:

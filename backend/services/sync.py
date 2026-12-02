@@ -34,7 +34,42 @@ _SYNC_LOCK = threading.Lock()
 CONTEXT_CACHE_TTL = timedelta(hours=6)
 SYNC_LOCK_KEY = "system:sync_lock"
 SYNC_LOCK_STALE_MINUTES = 15
-_PG_SYNC_LOCK_KEY = 84729101
+PG_PIPELINE_LOCK_KEY = 84729101
+_PG_SYNC_LOCK_KEY = PG_PIPELINE_LOCK_KEY
+
+
+def acquire_pg_advisory_lock(bind: Any, lock_key: int = PG_PIPELINE_LOCK_KEY) -> tuple[bool, Any]:
+    """Acquire a session-level PostgreSQL advisory lock on a dedicated physical connection."""
+    if bind is None or getattr(getattr(bind, "dialect", None), "name", None) != "postgresql":
+        return True, None
+    lock_conn = bind.connect()
+    try:
+        locked = bool(lock_conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": lock_key}).scalar())
+        if not locked:
+            lock_conn.close()
+            return False, None
+        return True, lock_conn
+    except Exception:
+        try:
+            lock_conn.close()
+        except Exception:
+            pass
+        raise
+
+
+def release_pg_advisory_lock(lock_conn: Any, lock_key: int = PG_PIPELINE_LOCK_KEY) -> None:
+    """Release the PostgreSQL advisory lock on the same physical connection and close it."""
+    if lock_conn is None:
+        return
+    try:
+        lock_conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": lock_key})
+    except Exception:
+        pass
+    finally:
+        try:
+            lock_conn.close()
+        except Exception:
+            pass
 
 
 def acquire_db_sync_lock(db: Session, now: Optional[datetime] = None) -> bool:
@@ -119,43 +154,25 @@ def run_sync_pipeline(
     if not _SYNC_LOCK.acquire(blocking=False):
         return {"status": "already_running"}
 
-    db: Session = SessionLocal()
-    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
-    pg_locked = False
+    db: Optional[Session] = None
+    pg_lock_conn: Any = None
     db_locked = False
+    log: Optional[SyncLog] = None
     try:
-        if is_pg:
-            pg_locked = bool(db.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": _PG_SYNC_LOCK_KEY}).scalar())
-            if not pg_locked:
-                db.close()
-                _SYNC_LOCK.release()
-                return {"status": "already_running"}
+        db = SessionLocal()
+        pg_locked, pg_lock_conn = acquire_pg_advisory_lock(db.get_bind(), PG_PIPELINE_LOCK_KEY)
+        if not pg_locked:
+            return {"status": "already_running"}
+
         db_locked = acquire_db_sync_lock(db)
         if not db_locked:
-            if is_pg and pg_locked:
-                try:
-                    db.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _PG_SYNC_LOCK_KEY})
-                except Exception:
-                    pass
-            db.close()
-            _SYNC_LOCK.release()
             return {"status": "already_running"}
-    except Exception:
-        if is_pg and pg_locked:
-            try:
-                db.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _PG_SYNC_LOCK_KEY})
-            except Exception:
-                pass
-        db.close()
-        _SYNC_LOCK.release()
-        raise
 
-    log = SyncLog(status="RUNNING", message="Started Engine v5.1 sync pipeline")
-    db.add(log)
-    db.commit()
-    db.refresh(log)
+        log = SyncLog(status="RUNNING", message="Started Engine v5.1 sync pipeline")
+        db.add(log)
+        db.commit()
+        db.refresh(log)
 
-    try:
         now = datetime.now(timezone.utc)
         horizon_48h = now + timedelta(hours=48)
         bulletin = fetch_iddaa_bulletin()
@@ -185,7 +202,7 @@ def run_sync_pipeline(
                 match.league = item["league"]
                 match.is_major_league = item["is_major_league"]
                 match.start_time_utc = item["start_time_utc"]
-                if match.status != "FINISHED":
+                if match.status not in ("FINISHED", "VOID"):
                     match.status = item["status"]
                     if item["home_score"] is not None:
                         match.home_score = item["home_score"]
@@ -242,7 +259,7 @@ def run_sync_pipeline(
             if ext:
                 match.external_source = "espn"
                 match.external_match_id = ext["espn_id"]
-                if match.status != "FINISHED" and ext.get("state") == "in":
+                if match.status not in ("FINISHED", "VOID") and ext.get("state") == "in":
                     if ext.get("home_score") is not None and ext.get("away_score") is not None:
                         match.status = "LIVE"
                         match.home_score = ext["home_score"]
@@ -659,29 +676,34 @@ def run_sync_pipeline(
             "odds_api": odds_api_res,
         }
     except Exception as exc:
-        db.rollback()
-        log.status = "ERROR"
-        log.finished_at = datetime.now(timezone.utc)
-        log.message = str(exc)[:500]
-        db.commit()
-        try:
-            from app.telegram_bot import check_and_send_health_alerts
-            check_and_send_health_alerts(db)
-        except Exception:
-            pass
+        if db is not None:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            if log is not None:
+                try:
+                    log.status = "ERROR"
+                    log.finished_at = datetime.now(timezone.utc)
+                    log.message = str(exc)[:500]
+                    db.commit()
+                    from app.telegram_bot import check_and_send_health_alerts
+                    check_and_send_health_alerts(db)
+                except Exception:
+                    pass
         raise
     finally:
-        if db_locked:
+        if db_locked and db is not None:
             try:
                 release_db_sync_lock(db)
             except Exception:
                 pass
-        if is_pg and pg_locked:
+        release_pg_advisory_lock(pg_lock_conn, PG_PIPELINE_LOCK_KEY)
+        if db is not None:
             try:
-                db.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _PG_SYNC_LOCK_KEY})
+                db.close()
             except Exception:
                 pass
-        db.close()
         _SYNC_LOCK.release()
 
 

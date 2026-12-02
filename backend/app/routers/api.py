@@ -493,6 +493,8 @@ def get_match_detail(
     top_pred = None
     if prediction_id is not None:
         top_pred = next((p for p in preds if p.id == prediction_id), None)
+        if top_pred is None:
+            raise HTTPException(status_code=404, detail="Prediction not found for this match")
     if top_pred is None and market_key and selection_key:
         mk_u = market_key.strip().upper()
         sk_u = selection_key.strip().upper()
@@ -746,20 +748,6 @@ def get_coupons(
     include_history: bool = Query(default=False),
     db: Session = Depends(get_db),
 ):
-    global _LAST_COUPON_LIVE_REFRESH
-    now_mono = time.monotonic()
-    if now_mono - _LAST_COUPON_LIVE_REFRESH >= 90.0:
-        if _COUPON_REFRESH_LOCK.acquire(blocking=False):
-            try:
-                _LAST_COUPON_LIVE_REFRESH = now_mono
-                from services.settlement import refresh_live_coupon_matches
-                if refresh_live_coupon_matches(db) > 0:
-                    clear_api_cache()
-            except Exception:
-                pass
-            finally:
-                _COUPON_REFRESH_LOCK.release()
-
     cache_key = f"coupons:{include_history}"
     cached = _cache_get(cache_key)
     if cached is not None:

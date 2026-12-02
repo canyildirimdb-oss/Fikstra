@@ -748,6 +748,7 @@ def analyze_upcoming_matches(db: Session) -> int:
                     Prediction.market_key == odd.market_key,
                     Prediction.selection_key == odd.selection_key,
                     Prediction.status == "PENDING",
+                    Prediction.published_at.is_(None),
                     ~Prediction.id.in_(select(CouponItem.prediction_id)),
                 ).delete(synchronize_session=False)
                 continue

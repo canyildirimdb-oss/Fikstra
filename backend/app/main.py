@@ -48,10 +48,16 @@ from app.telegram_bot import (
 from services.ai_summary import is_gemini_circuit_open
 from services.push import notify_sportoto_published
 from services.settlement import settle_coupons, settle_finished_matches
-from services.sync import is_sync_running, run_sync_pipeline
+from services.sync import (
+    PG_PIPELINE_LOCK_KEY,
+    acquire_pg_advisory_lock,
+    is_sync_running,
+    release_pg_advisory_lock,
+    run_sync_pipeline,
+)
 
 _SETTLE_LOCK = threading.Lock()
-_PG_SETTLE_LOCK_KEY = 84729102
+_PG_SETTLE_LOCK_KEY = PG_PIPELINE_LOCK_KEY
 _ALLOWED_PUSH_HOSTS = {
     "fcm.googleapis.com",
     "updates.push.services.mozilla.com",
@@ -152,16 +158,14 @@ def trigger_cron_settle(
     if not _SETTLE_LOCK.acquire(blocking=False):
         return {"status": "already_running", "skipped_external": True, "settled_matches": 0, "odds_api_credits_used": 0}
 
-    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
-    pg_locked = False
+    pg_lock_conn: Any = None
     try:
-        if is_pg:
-            pg_locked = bool(db.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": _PG_SETTLE_LOCK_KEY}).scalar())
-            if not pg_locked:
-                return {"status": "already_running", "skipped_external": True, "settled_matches": 0, "odds_api_credits_used": 0}
+        pg_locked, pg_lock_conn = acquire_pg_advisory_lock(db.get_bind(), PG_PIPELINE_LOCK_KEY)
+        if not pg_locked:
+            return {"status": "already_running", "skipped_external": True, "settled_matches": 0, "odds_api_credits_used": 0}
 
         now = datetime.now(timezone.utc)
-        window_start = now - timedelta(hours=48)
+        window_start = now - timedelta(days=7)
         window_end = now - timedelta(minutes=95)
         has_unsettled = (
             db.query(Match.id)
@@ -226,11 +230,7 @@ def trigger_cron_settle(
             "odds_api_credits_used": 0,
         }
     finally:
-        if is_pg and pg_locked:
-            try:
-                db.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _PG_SETTLE_LOCK_KEY})
-            except Exception:
-                pass
+        release_pg_advisory_lock(pg_lock_conn, PG_PIPELINE_LOCK_KEY)
         _SETTLE_LOCK.release()
 
 
