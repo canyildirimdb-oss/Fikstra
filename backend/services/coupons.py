@@ -304,15 +304,16 @@ def _best_combo_for_pool(
         key=lambda p: _leg_quality_score(p, tier, now_utc, top_pick_ids),
         reverse=True,
     )
-    # Keep at most top 18 candidates (with max 1 per match_id first, then 2nd pick if pool is tiny)
+    # Keep top 2-3 valid candidates per match_id (capped at 24 total) so non-#1 picks can fill combos,
+    # while _combo_valid_and_score strictly enforces at most 1 leg per match_id in the final coupon.
     by_match: dict[int, list[Prediction]] = {}
     for p in scored:
         by_match.setdefault(p.match_id, []).append(p)
     trimmed: list[Prediction] = []
     for preds in by_match.values():
-        trimmed.append(preds[0])
+        trimmed.extend(preds[:3])
     trimmed.sort(key=lambda p: _leg_quality_score(p, tier, now_utc, top_pick_ids), reverse=True)
-    trimmed = trimmed[:18]
+    trimmed = trimmed[:24]
 
     if len(trimmed) < 2:
         return []
@@ -419,7 +420,7 @@ def _best_combo_for_pool(
         if res and (best_2 is None or res[0] > best_2[0]):
             best_2 = res
 
-    for comb in combinations(trimmed[:14], 3):
+    for comb in combinations(trimmed[:16], 3):
         res = _combo_valid_and_score(comb)
         if res and (best_3 is None or res[0] > best_3[0]):
             best_3 = res

@@ -98,14 +98,17 @@ def ensure_schema():
         ],
         "predictions": [
             ("closing_odd", "FLOAT"),
+            ("closing_no_vig_prob", "FLOAT"),
             ("clv_pct", "FLOAT"),
             ("kelly_units", "FLOAT"),
             ("trap_warning", "BOOLEAN DEFAULT FALSE"),
             ("is_top_pick", "BOOLEAN DEFAULT FALSE"),
+            ("model_version", "VARCHAR(32)"),
             ("published_odd", "FLOAT"),
             ("published_confidence", "FLOAT"),
             ("published_prob", "FLOAT"),
             ("published_at", "TIMESTAMP"),
+            ("published_snapshot_json", "TEXT"),
         ],
         "coupons": [
             ("is_locked", "BOOLEAN DEFAULT FALSE"),
@@ -136,8 +139,9 @@ def ensure_schema():
         for col_name, col_type in cols_spec:
             if col_name not in existing:
                 sql_type = "TIMESTAMPTZ" if (is_pg and col_type == "TIMESTAMP") else col_type
+                add_clause = "ADD COLUMN IF NOT EXISTS" if is_pg else "ADD COLUMN"
                 with engine.begin() as conn:
-                    conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {sql_type}"))
+                    conn.execute(text(f"ALTER TABLE {tbl} {add_clause} {col_name} {sql_type}"))
 
     # One-time safe backfill for legacy official settled top picks missing published_at
     if "predictions" in tables:
@@ -193,6 +197,7 @@ def ensure_schema():
         "CREATE INDEX IF NOT EXISTS ix_matches_start_time_utc ON matches (start_time_utc)",
         "CREATE INDEX IF NOT EXISTS ix_predictions_match_id ON predictions (match_id)",
         "CREATE INDEX IF NOT EXISTS ix_predictions_settled_at ON predictions (settled_at)",
+        "CREATE INDEX IF NOT EXISTS ix_predictions_model_version ON predictions (model_version)",
         "CREATE INDEX IF NOT EXISTS ix_predictions_status_top ON predictions (status, is_top_pick)",
         "CREATE INDEX IF NOT EXISTS ix_coupon_items_prediction_id ON coupon_items (prediction_id)",
         "CREATE INDEX IF NOT EXISTS ix_odds_history_match_recorded ON odds_history (match_id, recorded_at)",

@@ -24,11 +24,11 @@ from scrapers.iddaa import fetch_iddaa_bulletin
 from scrapers.odds_api import sync_the_odds_api
 from scrapers.understat import UNDERSTAT_LEAGUES, fetch_understat_league_xg, lookup_understat_xg
 from services.ai_summary import generate_match_summary
-from services.analyzer import analyze_upcoming_matches
+from services.analyzer import _EXPECTED_MARKET_OUTCOMES, analyze_upcoming_matches
 from services.coupons import generate_daily_coupons
 from services.push import dispatch_sync_alerts
 from services.settlement import settle_finished_matches
-from utils.team_matcher import find_best_external_match
+from utils.team_matcher import find_best_external_match, normalize_team_name
 
 _SYNC_LOCK = threading.Lock()
 CONTEXT_CACHE_TTL = timedelta(hours=6)
@@ -144,6 +144,80 @@ def _is_ctx_fresh(ctx: MatchContext | None, now: datetime) -> bool:
     return ts >= (now - CONTEXT_CACHE_TTL)
 
 
+def _find_existing_physical_match(db: Session, item: dict[str, Any]) -> Optional[Match]:
+    """
+    Secondary physical match deduplication for newly synced bulletin items:
+    1. Match by (external_source, external_match_id) if provided.
+    2. Match by normalized (home_team, away_team) within +/-15 min kickoff among SCHEDULED matches.
+    """
+    ext_src = item.get("external_source")
+    ext_id = item.get("external_match_id")
+    if ext_src and ext_id:
+        by_ext = (
+            db.query(Match)
+            .filter(Match.external_source == str(ext_src), Match.external_match_id == str(ext_id))
+            .first()
+        )
+        if by_ext:
+            return by_ext
+
+    st = item.get("start_time_utc")
+    if not st:
+        return None
+    if st.tzinfo is None:
+        st = st.replace(tzinfo=timezone.utc)
+    w_lo = st - timedelta(minutes=15)
+    w_hi = st + timedelta(minutes=15)
+    norm_h = normalize_team_name(item.get("home_team") or "")
+    norm_a = normalize_team_name(item.get("away_team") or "")
+    if not norm_h or not norm_a:
+        return None
+
+    cands = (
+        db.query(Match)
+        .filter(
+            Match.status == "SCHEDULED",
+            Match.start_time_utc >= w_lo,
+            Match.start_time_utc <= w_hi,
+        )
+        .all()
+    )
+    for cand in cands:
+        if normalize_team_name(cand.home_team) == norm_h and normalize_team_name(cand.away_team) == norm_a:
+            return cand
+    return None
+
+
+def _compute_closing_no_vig_prob(
+    market_key: str,
+    selection_key: str,
+    curr_odd: float,
+    match_odds: dict[tuple[str, str], OddsCurrent],
+) -> Optional[float]:
+    if not curr_odd or curr_odd <= 1.0:
+        return None
+    if market_key == "CS":
+        ms_objs = [match_odds.get(("MS", k)) for k in ("1", "X", "2")]
+        if all(o is not None and o.iddaa_odd and o.iddaa_odd > 1.0 for o in ms_objs):
+            overround = sum(1.0 / o.iddaa_odd for o in ms_objs if o is not None)
+            if overround > 0:
+                ms_p = {k: (1.0 / match_odds[("MS", k)].iddaa_odd) / overround for k in ("1", "X", "2")}
+                if selection_key == "1X":
+                    return round(min(0.99, ms_p["1"] + ms_p["X"]), 4)
+                if selection_key == "12":
+                    return round(min(0.99, ms_p["1"] + ms_p["2"]), 4)
+                if selection_key == "X2":
+                    return round(min(0.99, ms_p["X"] + ms_p["2"]), 4)
+    expected = _EXPECTED_MARKET_OUTCOMES.get(market_key, ())
+    if expected:
+        objs = [match_odds.get((market_key, k)) for k in expected]
+        if all(o is not None and o.iddaa_odd and o.iddaa_odd > 1.0 for o in objs):
+            overround = sum(1.0 / o.iddaa_odd for o in objs if o is not None)
+            if overround > 0:
+                return round((1.0 / curr_odd) / overround, 4)
+    return round(min(0.95, 1.0 / curr_odd), 4)
+
+
 def run_sync_pipeline(
     max_external_enrich: int = 40,
     max_tm_fresh: int = 16,
@@ -182,6 +256,8 @@ def run_sync_pipeline(
 
         for item in bulletin:
             match = db.query(Match).filter(Match.iddaa_id == item["iddaa_id"]).first()
+            if not match:
+                match = _find_existing_physical_match(db, item)
             if not match:
                 match = Match(
                     iddaa_id=item["iddaa_id"],
@@ -582,20 +658,21 @@ def run_sync_pipeline(
             )
             .all()
         )
+        near_mids = list({np.match_id for np in near_preds})
+        near_odds_by_mid: dict[int, dict[tuple[str, str], OddsCurrent]] = {}
+        if near_mids:
+            for o in db.query(OddsCurrent).filter(OddsCurrent.match_id.in_(near_mids)).all():
+                near_odds_by_mid.setdefault(o.match_id, {})[(o.market_key, o.selection_key)] = o
         for np in near_preds:
-            curr_o = (
-                db.query(OddsCurrent)
-                .filter(
-                    OddsCurrent.match_id == np.match_id,
-                    OddsCurrent.market_key == np.market_key,
-                    OddsCurrent.selection_key == np.selection_key,
-                )
-                .first()
-            )
+            match_odds = near_odds_by_mid.get(np.match_id, {})
+            curr_o = match_odds.get((np.market_key, np.selection_key))
             if curr_o and curr_o.iddaa_odd > 1.0:
                 ref_odd = np.published_odd if np.published_odd is not None else np.iddaa_odd
                 np.closing_odd = curr_o.iddaa_odd
                 np.clv_pct = round(((ref_odd / curr_o.iddaa_odd) - 1.0) * 100.0, 2)
+                np.closing_no_vig_prob = _compute_closing_no_vig_prob(
+                    np.market_key, np.selection_key, curr_o.iddaa_odd, match_odds
+                )
         db.commit()
 
         settled = settle_finished_matches(db, espn_events=espn_events)
@@ -994,7 +1071,7 @@ def refresh_all_active_forms(
 def _backfill_missing_logos_from_fotmob(db: Session, matches: list[Match]) -> int:
     """Populate missing home/away logos from FotMob public match schedule (0 Odds API credits)."""
     from scrapers.external_data import fetch_fotmob_matches_for_dates
-    from utils.team_matcher import find_best_external_match
+    from utils.team_matcher import find_best_external_match, normalize_team_name
 
     missing = [m for m in matches if not m.home_logo_url or not m.away_logo_url]
     if not missing:

@@ -499,8 +499,9 @@ def sync_sportoto_auto(db: Session, *, trigger_notifications: bool = True) -> di
             )
             db.add(sm)
         else:
-            # Refresh unsettled rows before kickoff
-            if sm.actual_result is None and week.status != "SETTLED":
+            # Refresh unsettled rows ONLY before the week is published & locked
+            week_locked = week.status in {"PUBLISHED", "SETTLED"} and week.published_at is not None
+            if sm.actual_result is None and not week_locked:
                 if pred_id and not sm.prediction_id:
                     sm.prediction_id = pred_id
                 if src == "fikstra_model" and prob_1 is not None:
@@ -512,8 +513,8 @@ def sync_sportoto_auto(db: Session, *, trigger_notifications: bool = True) -> di
                     sm.source = "market_devig"
                     sm.odd_1, sm.odd_x, sm.odd_2 = odd_1, odd_x, odd_2
                     sm.prob_1, sm.prob_x, sm.prob_2 = prob_1, prob_x, prob_2
-                if pub_1 is not None and pub_x is not None and pub_2 is not None:
-                    sm.public_pct_1, sm.public_pct_x, sm.public_pct_2 = pub_1, pub_x, pub_2
+            if not week_locked and pub_1 is not None and pub_x is not None and pub_2 is not None:
+                sm.public_pct_1, sm.public_pct_x, sm.public_pct_2 = pub_1, pub_x, pub_2
             if not sm.actual_result and actual_res in VALID_RESULTS:
                 sm.actual_result = actual_res
 

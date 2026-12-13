@@ -12,6 +12,7 @@ from app.models import CouponItem, Match, MatchContext, OddsCurrent, OddsHistory
 MIN_ODD_RULE = 1.30
 MAX_HIGHLIGHT_ODD = 4.00
 STALE_GLOBAL_ODD_HOURS = 24.0
+MODEL_VERSION = "v4_calibrated"
 
 _CUP_TOURNAMENT_KEYWORDS = (
     "kupa",
@@ -1101,6 +1102,30 @@ def analyze_upcoming_matches(db: Session) -> int:
                     p.published_confidence = p.confidence_score
                     p.published_prob = round(float(pub_prob_pct) / 100.0, 4) if pub_prob_pct is not None else None
                     p.published_at = now
+                    if p.model_version is None:
+                        p.model_version = MODEL_VERSION
+                    if p.published_snapshot_json is None:
+                        mkt_imp_pct = bd_best.get("true_prob_pct")
+                        snapshot = {
+                            "model_version": MODEL_VERSION,
+                            "odd": p.iddaa_odd,
+                            "confidence": p.confidence_score,
+                            "blended_prob": p.published_prob,
+                            "market_implied_prob": (
+                                round(float(mkt_imp_pct) / 100.0, 4) if mkt_imp_pct is not None else None
+                            ),
+                            "value_edge_pct": p.value_edge_pct,
+                            "fresh_global_odd_used": p.global_odd,
+                            "data_quality": {
+                                "has_home_form": bool(ctx and ctx.home_form),
+                                "has_away_form": bool(ctx and ctx.away_form),
+                                "has_tm_injuries": bool(
+                                    ctx and ctx.injuries_json and "tm_injuries" in (match.data_status or "")
+                                ),
+                                "is_major_league": bool(match.is_major_league),
+                            },
+                        }
+                        p.published_snapshot_json = json.dumps(snapshot)
 
     db.commit()
     return updated_count

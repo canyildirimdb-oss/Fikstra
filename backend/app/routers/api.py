@@ -35,7 +35,7 @@ from app.models import (
 from app.sportoto_engine import optimize_toto, serialize_sportoto_week
 from scrapers.iddaa import is_youth_or_women_match
 from services.ai_summary import generate_match_summary, sanitize_turkish_summary
-from services.analyzer import MAX_HIGHLIGHT_ODD, MIN_ODD_RULE
+from services.analyzer import MAX_HIGHLIGHT_ODD, MIN_ODD_RULE, _is_cup_or_tournament
 from services.coupons import extract_leg_probability
 from services.sync import is_sync_running, run_sync_pipeline
 from utils.formatting import format_league_name_tr, format_pick_tr
@@ -576,6 +576,49 @@ def get_predictions(
     return _cache_set(cache_key, {"count": len(items), "items": items})
 
 
+def _parse_published_snapshot(p: Prediction) -> Optional[dict[str, Any]]:
+    raw = getattr(p, "published_snapshot_json", None)
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+
+def _build_top_prediction_payload(top_pred: Optional[Prediction]) -> Optional[dict[str, Any]]:
+    if not top_pred:
+        return None
+    snap = _parse_published_snapshot(top_pred) or {}
+    eff_odd = snap.get("odd")
+    if eff_odd is None:
+        eff_odd = top_pred.published_odd if top_pred.published_odd is not None else top_pred.iddaa_odd
+    eff_conf = snap.get("confidence")
+    if eff_conf is None:
+        eff_conf = top_pred.published_confidence if top_pred.published_confidence is not None else top_pred.confidence_score
+    eff_global = snap.get("fresh_global_odd_used") if "fresh_global_odd_used" in snap else top_pred.global_odd
+    eff_edge = snap.get("value_edge_pct") if "value_edge_pct" in snap else top_pred.value_edge_pct
+    return {
+        "prediction_id": top_pred.id,
+        "market_key": top_pred.market_key,
+        "selection_key": top_pred.selection_key,
+        "model_version": snap.get("model_version") or top_pred.model_version,
+        "iddaa_odd": eff_odd,
+        "global_odd": eff_global,
+        "confidence_score": eff_conf,
+        "value_edge_pct": eff_edge,
+        "odds_drop_pct": top_pred.odds_drop_pct,
+        "status": top_pred.status,
+        "published_odd": top_pred.published_odd,
+        "published_confidence": top_pred.published_confidence,
+        "closing_odd": top_pred.closing_odd,
+        "closing_no_vig_prob": top_pred.closing_no_vig_prob,
+        "clv_pct": top_pred.clv_pct,
+        "breakdown": json.loads(top_pred.score_breakdown_json),
+    }
+
+
 @router.get("/matches/{match_id}")
 def get_match_detail(
     match_id: int,
@@ -661,24 +704,7 @@ def get_match_detail(
         "data_status": m.data_status,
         **_match_time_info(m.start_time_utc),
         "context": _build_match_detail_ctx(db, m, top_pred),
-        "top_prediction": {
-            "prediction_id": top_pred.id,
-            "market_key": top_pred.market_key,
-            "selection_key": top_pred.selection_key,
-            "iddaa_odd": top_pred.published_odd if top_pred.published_odd is not None else top_pred.iddaa_odd,
-            "global_odd": top_pred.global_odd,
-            "confidence_score": top_pred.published_confidence if top_pred.published_confidence is not None else top_pred.confidence_score,
-            "value_edge_pct": top_pred.value_edge_pct,
-            "odds_drop_pct": top_pred.odds_drop_pct,
-            "status": top_pred.status,
-            "published_odd": top_pred.published_odd,
-            "published_confidence": top_pred.published_confidence,
-            "closing_odd": top_pred.closing_odd,
-            "clv_pct": top_pred.clv_pct,
-            "breakdown": json.loads(top_pred.score_breakdown_json),
-        }
-        if top_pred
-        else None,
+        "top_prediction": _build_top_prediction_payload(top_pred),
         "other_predictions": other_preds,
         "odds": [
             {
@@ -1098,7 +1124,10 @@ def get_performance(db: Session = Depends(get_db)):
     ]
     for p in settled:
         outcome = 1.0 if p.status == "WON" else 0.0
-        if p.published_prob is not None:
+        snap = _parse_published_snapshot(p)
+        if snap and snap.get("blended_prob") is not None:
+            brier_terms.append((float(snap["blended_prob"]) - outcome) ** 2)
+        elif p.published_prob is not None:
             brier_terms.append((float(p.published_prob) - outcome) ** 2)
         else:
             bd = json.loads(p.score_breakdown_json) if p.score_breakdown_json else {}
@@ -1348,6 +1377,171 @@ def _compute_performance_breakdown(
     return {
         "by_league": _serialize(by_league),
         "by_market": _serialize(by_market),
+    }
+
+
+@router.get("/admin/model-diagnostics")
+def get_admin_model_diagnostics(
+    x_cron_secret: Optional[str] = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    verify_cron_secret(x_cron_secret)
+
+    eff_conf = func.coalesce(Prediction.published_confidence, Prediction.confidence_score)
+    eff_odd = func.coalesce(Prediction.published_odd, Prediction.iddaa_odd)
+    rows = (
+        db.query(
+            Prediction.match_id,
+            Prediction.status,
+            Prediction.model_version,
+            Prediction.published_odd,
+            Prediction.iddaa_odd,
+            Prediction.published_confidence,
+            Prediction.confidence_score,
+            Prediction.published_prob,
+            Prediction.closing_odd,
+            Prediction.closing_no_vig_prob,
+            Prediction.clv_pct,
+            Prediction.global_odd,
+            Prediction.published_snapshot_json,
+            Prediction.score_breakdown_json,
+            Match.league,
+            Match.is_major_league,
+            MatchContext.home_form,
+            MatchContext.away_form,
+        )
+        .join(Match, Prediction.match_id == Match.id)
+        .outerjoin(MatchContext, MatchContext.match_id == Match.id)
+        .filter(
+            Prediction.status.in_(["WON", "LOST"]),
+            Prediction.is_top_pick.is_(True),
+            eff_conf >= 60.0,
+            eff_odd >= MIN_ODD_RULE,
+            eff_odd < MAX_HIGHLIGHT_ODD,
+            Prediction.published_at.isnot(None),
+            Prediction.published_at < Match.start_time_utc,
+        )
+        .order_by(Match.start_time_utc.desc(), Prediction.id.desc())
+        .all()
+    )
+
+    seen_mids: set[int] = set()
+    by_version: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_band: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_league_class: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_form_quality: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_global_quality: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    for r in rows:
+        if r.match_id in seen_mids:
+            continue
+        seen_mids.add(r.match_id)
+
+        snap = None
+        if r.published_snapshot_json:
+            try:
+                snap = json.loads(r.published_snapshot_json)
+            except Exception:
+                snap = None
+
+        odd_f = float(
+            (snap.get("odd") if isinstance(snap, dict) and snap.get("odd") is not None else None)
+            or (r.published_odd if r.published_odd is not None else r.iddaa_odd)
+        )
+        conf_f = float(
+            (snap.get("confidence") if isinstance(snap, dict) and snap.get("confidence") is not None else None)
+            or (r.published_confidence if r.published_confidence is not None else r.confidence_score)
+        )
+        prob_f: Optional[float] = None
+        if isinstance(snap, dict) and snap.get("blended_prob") is not None:
+            prob_f = float(snap["blended_prob"])
+        elif r.published_prob is not None:
+            prob_f = float(r.published_prob)
+        elif r.score_breakdown_json:
+            try:
+                bd = json.loads(r.score_breakdown_json)
+                pct = bd.get("blended_prob_pct") or bd.get("true_prob_pct")
+                if pct is not None:
+                    prob_f = float(pct) / 100.0
+            except Exception:
+                prob_f = None
+
+        raw_clv = None
+        if r.closing_odd and r.closing_odd > 1.0:
+            raw_clv = ((odd_f / float(r.closing_odd)) - 1.0) * 100.0
+        elif r.clv_pct is not None:
+            raw_clv = float(r.clv_pct)
+
+        no_vig_clv = None
+        if r.closing_no_vig_prob is not None and r.closing_no_vig_prob > 0.0:
+            no_vig_clv = ((odd_f * float(r.closing_no_vig_prob)) - 1.0) * 100.0
+
+        rec = {
+            "won": r.status == "WON",
+            "profit": (odd_f - 1.0) if r.status == "WON" else -1.0,
+            "brier": ((prob_f - (1.0 if r.status == "WON" else 0.0)) ** 2) if prob_f is not None else None,
+            "raw_clv": raw_clv,
+            "no_vig_clv": no_vig_clv,
+        }
+
+        ver = (snap.get("model_version") if isinstance(snap, dict) else None) or r.model_version or "legacy"
+        by_version[str(ver)].append(rec)
+
+        if conf_f >= 75.0:
+            band = "75+"
+        elif conf_f >= 68.0:
+            band = "68-74"
+        else:
+            band = "60-67"
+        by_band[band].append(rec)
+
+        if _is_cup_or_tournament(r.league or ""):
+            l_cls = "Kupa"
+        elif r.is_major_league:
+            l_cls = "Major"
+        else:
+            l_cls = "Alt"
+        by_league_class[l_cls].append(rec)
+
+        dq = snap.get("data_quality") if isinstance(snap, dict) and isinstance(snap.get("data_quality"), dict) else None
+        has_full_form = bool(dq.get("has_home_form") and dq.get("has_away_form")) if dq is not None else bool(r.home_form and r.away_form)
+        by_form_quality["full_form" if has_full_form else "missing_form"].append(rec)
+
+        has_global = (
+            dq is not None and snap.get("fresh_global_odd_used") is not None
+            if isinstance(snap, dict) and "fresh_global_odd_used" in snap
+            else (r.global_odd is not None and r.global_odd > 1.0)
+        )
+        by_global_quality["fresh_global" if has_global else "single_source"].append(rec)
+
+    def _agg(items: list[dict[str, Any]]) -> dict[str, Any]:
+        cnt = len(items)
+        won = sum(1 for x in items if x["won"])
+        lost = cnt - won
+        roi = round((sum(x["profit"] for x in items) / cnt) * 100.0, 2) if cnt else None
+        briers = [x["brier"] for x in items if x["brier"] is not None]
+        raw_clvs = [x["raw_clv"] for x in items if x["raw_clv"] is not None]
+        nv_clvs = [x["no_vig_clv"] for x in items if x["no_vig_clv"] is not None]
+        return {
+            "count": cnt,
+            "won": won,
+            "lost": lost,
+            "win_rate_pct": round((won / cnt) * 100.0, 1) if cnt else None,
+            "roi_1u_pct": roi,
+            "brier_score": round(sum(briers) / len(briers), 4) if briers else None,
+            "avg_raw_clv_pct": round(sum(raw_clvs) / len(raw_clvs), 2) if raw_clvs else None,
+            "avg_no_vig_clv_pct": round(sum(nv_clvs) / len(nv_clvs), 2) if nv_clvs else None,
+        }
+
+    return {
+        "total_settled": len(seen_mids),
+        "by_model_version": {k: _agg(v) for k, v in by_version.items()},
+        "by_confidence_band": {k: _agg(v) for k, v in by_band.items()},
+        "by_league_class": {k: _agg(v) for k, v in by_league_class.items()},
+        "by_data_quality": {
+            "form": {k: _agg(v) for k, v in by_form_quality.items()},
+            "global_odds": {k: _agg(v) for k, v in by_global_quality.items()},
+        },
     }
 
 
