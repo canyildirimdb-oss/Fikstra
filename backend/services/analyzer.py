@@ -11,6 +11,50 @@ from app.models import CouponItem, Match, MatchContext, OddsCurrent, OddsHistory
 
 MIN_ODD_RULE = 1.30
 MAX_HIGHLIGHT_ODD = 4.00
+STALE_GLOBAL_ODD_HOURS = 24.0
+
+_CUP_TOURNAMENT_KEYWORDS = (
+    "kupa",
+    "kupasi",
+    "cup",
+    "afc",
+    "eleme",
+    "qualif",
+    "playoff",
+    "play-off",
+    "pokal",
+    "coppa",
+    "coupe",
+    "copa",
+    "taca",
+    "taça",
+    "beker",
+    "trophy",
+    "shield",
+)
+
+
+def _is_cup_or_tournament(league: str) -> bool:
+    norm = " ".join((league or "").lower().translate(str.maketrans("çğıöşü", "cgiosu")).split())
+    if not norm:
+        return False
+    return any(kw in norm for kw in _CUP_TOURNAMENT_KEYWORDS)
+
+
+def _fresh_global_odd(
+    odd: Optional[OddsCurrent],
+    now_utc: Optional[datetime] = None,
+    max_age_hours: float = STALE_GLOBAL_ODD_HOURS,
+) -> Optional[float]:
+    if not odd or not odd.global_avg_odd or odd.global_avg_odd <= 1.0:
+        return None
+    upd = getattr(odd, "updated_at", None)
+    if upd is not None:
+        ref_now = now_utc or datetime.now(timezone.utc)
+        upd_utc = upd.replace(tzinfo=timezone.utc) if upd.tzinfo is None else upd
+        if (ref_now - upd_utc).total_seconds() > max_age_hours * 3600.0:
+            return None
+    return float(odd.global_avg_odd)
 
 BASE_HOME_GF = 1.45
 BASE_HOME_GA = 1.15
@@ -355,14 +399,19 @@ _EXPECTED_MARKET_OUTCOMES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _devig(market_key: str, odds_map: dict[tuple[str, str], OddsCurrent]) -> dict[str, float]:
+def _devig(
+    market_key: str,
+    odds_map: dict[tuple[str, str], OddsCurrent],
+    now_utc: Optional[datetime] = None,
+) -> dict[str, float]:
     """
     Compute de-vigged implied probabilities for a market:
     - MS requires all 3 outcomes (1, X, 2); AU_*/KG require 2 outcomes. Incomplete groups are NOT de-vigged.
     - CS (1X, 12, X2) is NEVER de-vigged from its 3-way sum; it is derived from de-vigged MS probabilities.
+    - Stale global_avg_odd (>24h) is ignored.
     """
     if market_key == "CS":
-        ms_probs = _devig("MS", odds_map)
+        ms_probs = _devig("MS", odds_map, now_utc=now_utc)
         if "1" in ms_probs and "X" in ms_probs and "2" in ms_probs:
             return {
                 "1X": min(0.99, ms_probs["1"] + ms_probs["X"]),
@@ -374,7 +423,8 @@ def _devig(market_key: str, odds_map: dict[tuple[str, str], OddsCurrent]) -> dic
         for sk in ("1X", "12", "X2"):
             o = odds_map.get(("CS", sk))
             if o:
-                ref = o.global_avg_odd if (o.global_avg_odd and o.global_avg_odd > 1.0) else o.iddaa_odd
+                g_odd = _fresh_global_odd(o, now_utc)
+                ref = g_odd if g_odd is not None else o.iddaa_odd
                 if ref and ref > 1.0:
                     out_cs[sk] = min(0.95, 1.0 / ref)
         return out_cs
@@ -382,12 +432,14 @@ def _devig(market_key: str, odds_map: dict[tuple[str, str], OddsCurrent]) -> dic
     expected = _EXPECTED_MARKET_OUTCOMES.get(market_key, ())
     if expected:
         objs = [odds_map.get((market_key, k)) for k in expected]
-        if all(o is not None and o.global_avg_odd and o.global_avg_odd > 1.0 for o in objs):
-            overround = sum(1.0 / o.global_avg_odd for o in objs if o is not None and o.global_avg_odd)
+        fresh_globals = [_fresh_global_odd(o, now_utc) for o in objs]
+        if all(g is not None for g in fresh_globals):
+            overround = sum(1.0 / g for g in fresh_globals if g is not None)
             if overround > 0:
                 return {
-                    k: (1.0 / odds_map[(market_key, k)].global_avg_odd) / overround  # type: ignore[operator]
-                    for k in expected
+                    k: (1.0 / g) / overround  # type: ignore[operator]
+                    for k, g in zip(expected, fresh_globals)
+                    if g is not None
                 }
         if all(o is not None and o.iddaa_odd and o.iddaa_odd > 1.0 for o in objs):
             overround = sum(1.0 / o.iddaa_odd for o in objs if o is not None)
@@ -399,7 +451,8 @@ def _devig(market_key: str, odds_map: dict[tuple[str, str], OddsCurrent]) -> dic
     for (mk, sk), o in odds_map.items():
         if mk != market_key:
             continue
-        ref = o.global_avg_odd if (o.global_avg_odd and o.global_avg_odd > 1.0) else o.iddaa_odd
+        g_odd = _fresh_global_odd(o, now_utc)
+        ref = g_odd if g_odd is not None else o.iddaa_odd
         if ref and ref > 1.0:
             out[sk] = min(0.95, 1.0 / ref)
     return out
@@ -410,12 +463,14 @@ def _compute_value_component(
     odds_map: dict[tuple[str, str], OddsCurrent],
     calibrated_prob: Optional[float],
     true_prob: Optional[float] = None,
+    now_utc: Optional[datetime] = None,
 ) -> tuple[float, float, Optional[float], Optional[float], bool]:
+    fresh_g = _fresh_global_odd(odd, now_utc)
     if true_prob is None:
-        devigged = _devig(odd.market_key, odds_map)
+        devigged = _devig(odd.market_key, odds_map, now_utc=now_utc)
         true_prob = devigged.get(odd.selection_key)
         if true_prob is None:
-            ref = odd.global_avg_odd if (odd.global_avg_odd and odd.global_avg_odd > 1.0) else odd.iddaa_odd
+            ref = fresh_g if fresh_g is not None else odd.iddaa_odd
             true_prob = min(0.95, 1.0 / ref) if ref and ref > 1.0 else 0.5
 
     prob_pts = min(16.5, true_prob * 23.0)
@@ -423,8 +478,8 @@ def _compute_value_component(
     poisson_edge_pct: Optional[float] = None
     conflict_flag = False
 
-    if odd.global_avg_odd and odd.global_avg_odd > 1.0:
-        ratio = odd.iddaa_odd / odd.global_avg_odd
+    if fresh_g is not None:
+        ratio = odd.iddaa_odd / fresh_g
         value_edge_pct = round((ratio - 1.0) * 100.0, 2)
         if ratio >= 1.0:
             edge_pts = 15.0
@@ -577,7 +632,7 @@ def _compute_form_goals_component(
     conflict_flag: bool,
 ) -> float:
     if not ctx or (not ctx.home_form and not ctx.away_form and ctx.home_goals_avg is None):
-        return 10.0
+        return 6.5
 
     hf = json.loads(ctx.home_form) if ctx.home_form else []
     af = json.loads(ctx.away_form) if ctx.away_form else []
@@ -597,10 +652,22 @@ def _compute_form_goals_component(
             a_ga = ctx.away_conceded_avg if ctx.away_conceded_avg is not None else BASE_AWAY_GA
             total_form_goals = ((h_gf + a_ga) / 2.0) + ((a_gf + h_ga) / 2.0)
             if market_key.startswith("AU_"):
-                if selection_key == "UST" and total_form_goals > 2.6:
-                    form_pts = min(11.0, 6.5 + (total_form_goals - 2.6) * 2.5)
-                elif selection_key == "ALT" and total_form_goals < 2.2:
-                    form_pts = min(11.0, 6.5 + (2.2 - total_form_goals) * 2.5)
+                line_thresholds = {
+                    "AU_15": (1.95, 1.55),
+                    "AU_25": (2.60, 2.20),
+                    "AU_35": (3.30, 2.85),
+                }
+                ust_min, alt_max = line_thresholds.get(market_key, (2.60, 2.20))
+                if selection_key == "UST":
+                    if total_form_goals > ust_min:
+                        form_pts = min(11.0, 6.5 + (total_form_goals - ust_min) * 2.5)
+                    elif total_form_goals < ust_min - 0.35:
+                        form_pts = max(3.5, 6.5 - (ust_min - 0.35 - total_form_goals) * 1.5)
+                elif selection_key == "ALT":
+                    if total_form_goals < alt_max:
+                        form_pts = min(11.0, 6.5 + (alt_max - total_form_goals) * 2.5)
+                    elif total_form_goals > alt_max + 0.35:
+                        form_pts = max(3.5, 6.5 - (total_form_goals - (alt_max + 0.35)) * 1.5)
             elif market_key == "KG":
                 if selection_key == "VAR" and min(h_gf, a_gf) >= 1.25 and min(h_ga, a_ga) >= 1.10:
                     kg_ev = (min(h_gf, a_gf) + min(h_ga, a_ga)) - 2.35
@@ -624,7 +691,7 @@ def _compute_injury_component(
     data_status: str = "",
 ) -> tuple[float, bool]:
     if not ctx or not ctx.injuries_json or "tm_injuries" not in (data_status or ""):
-        return 12.0, False
+        return 9.0, False
 
     inj = json.loads(ctx.injuries_json)
     h_list = inj.get("home") or []
@@ -787,10 +854,11 @@ def analyze_upcoming_matches(db: Session) -> int:
 
             p_prob = poisson_map.get((odd.market_key, odd.selection_key)) if poisson_map else None
             # Compute de-vigged market probability first for Bayesian calibration
-            devigged_probs = _devig(odd.market_key, all_odds_map)
+            devigged_probs = _devig(odd.market_key, all_odds_map, now_utc=now)
             mkt_true_prob = devigged_probs.get(odd.selection_key)
+            fresh_global = _fresh_global_odd(odd, now)
             if mkt_true_prob is None:
-                ref = odd.global_avg_odd if (odd.global_avg_odd and odd.global_avg_odd > 1.0) else odd.iddaa_odd
+                ref = fresh_global if fresh_global is not None else odd.iddaa_odd
                 mkt_true_prob = min(0.95, 1.0 / ref) if ref and ref > 1.0 else 0.5
 
             sparse = _is_sparse_data(ctx, odd)
@@ -801,6 +869,7 @@ def analyze_upcoming_matches(db: Session) -> int:
                 all_odds_map,
                 calibrated_prob if p_prob is not None else None,
                 true_prob=mkt_true_prob,
+                now_utc=now,
             )
             blended_prob = calibrated_prob
 
@@ -843,13 +912,14 @@ def analyze_upcoming_matches(db: Session) -> int:
             # and cap genuinely abusive-vig odds (< -14% or ev_ratio < 0.82) below 60.
             ev_ratio = round(true_prob * odd.iddaa_odd, 4)
             neg_ev_penalty = 0.0
+            heavy_neg_ev_cap = False
             if ev_ratio < 0.82 or (edge_pct is not None and edge_pct < -14.0):
                 ev_deficit = max(0.0, 0.82 - ev_ratio)
                 global_deficit = max(0.0, (-14.0 - edge_pct) / 100.0) if (edge_pct is not None and edge_pct < -14.0) else 0.0
                 worst_deficit = max(ev_deficit, global_deficit)
                 neg_ev_penalty = round(min(15.0, 8.0 + worst_deficit * 50.0), 1)
                 total_score -= neg_ev_penalty
-                total_score = min(total_score, 59.5)
+                heavy_neg_ev_cap = True
             elif ev_ratio < 0.85 or (edge_pct is not None and edge_pct < -10.5):
                 ev_deficit = max(0.0, 0.90 - ev_ratio)
                 global_deficit = max(0.0, (-10.5 - edge_pct) / 100.0) if (edge_pct is not None and edge_pct < -10.5) else 0.0
@@ -872,6 +942,14 @@ def analyze_upcoming_matches(db: Session) -> int:
                         goal_std_adj = 1.5
                     total_score += goal_std_adj
 
+            both_forms = bool(ctx and ctx.home_form and ctx.away_form)
+            is_cup = _is_cup_or_tournament(match.league or "")
+            if is_cup:
+                total_score -= 4.0
+            if not match.is_major_league:
+                total_score -= 2.5
+
+            # Enforce all hard caps AFTER every bonus/penalty so no bonus can bypass a cap
             total_score = min(99.0, max(10.0, total_score))
 
             if true_prob < 0.35:
@@ -880,8 +958,16 @@ def analyze_upcoming_matches(db: Session) -> int:
                 total_score = min(total_score, 57.5)
             if odd.iddaa_odd >= MAX_HIGHLIGHT_ODD:
                 total_score = min(total_score, 48.0)
-            if not has_form and odd.global_avg_odd is None:
+            if not has_form and fresh_global is None:
                 total_score = min(total_score, 52.0)
+            elif not has_form:
+                total_score = min(total_score, 64.5)
+            if is_cup and (not both_forms or fresh_global is None):
+                total_score = min(total_score, 64.5)
+            if not match.is_major_league and (not both_forms or fresh_global is None):
+                total_score = min(total_score, 59.5)
+            if heavy_neg_ev_cap:
+                total_score = min(total_score, 59.5)
 
             total_score = round(total_score, 1)
             kelly = _quarter_kelly_units(
@@ -936,7 +1022,7 @@ def analyze_upcoming_matches(db: Session) -> int:
                     market_key=odd.market_key,
                     selection_key=odd.selection_key,
                     iddaa_odd=odd.iddaa_odd,
-                    global_odd=odd.global_avg_odd,
+                    global_odd=fresh_global,
                     confidence_score=total_score,
                     score_breakdown_json=json.dumps(breakdown),
                     value_edge_pct=edge_pct,
@@ -951,7 +1037,7 @@ def analyze_upcoming_matches(db: Session) -> int:
                 updated_count += 1
             elif pred.status == "PENDING":
                 pred.iddaa_odd = odd.iddaa_odd
-                pred.global_odd = odd.global_avg_odd
+                pred.global_odd = fresh_global
                 pred.confidence_score = total_score
                 pred.score_breakdown_json = json.dumps(breakdown)
                 pred.value_edge_pct = edge_pct

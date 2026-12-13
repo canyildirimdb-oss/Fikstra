@@ -575,6 +575,7 @@ def run_sync_pipeline(
             .join(Match, Prediction.match_id == Match.id)
             .filter(
                 Match.status == "SCHEDULED",
+                Match.start_time_utc > now,
                 Match.start_time_utc <= closing_cutoff,
                 Prediction.status == "PENDING",
                 Prediction.closing_odd.is_(None),

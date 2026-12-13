@@ -27,7 +27,7 @@ BANKO_CORE_MIN_COMBINED_PROB = 0.35
 BANKO_3LEG_MIN_PROB = 0.63
 BANKO_3LEG_MIN_CONF = 66.0
 BANKO_3LEG_MAX_ODD = 1.48
-BANKO_3LEG_MIN_COMBINED_PROB = 0.30
+BANKO_3LEG_MIN_COMBINED_PROB = 0.35
 BANKO_TOTAL_ODD_MIN = 1.75
 BANKO_TOTAL_ODD_MAX = 2.65
 BANKO_DEAD_ODD_EDGE_FLOOR = -10.5
@@ -39,14 +39,23 @@ DENGELI_MIN_ODD = 1.42
 DENGELI_MAX_ODD = 2.10
 DENGELI_MIN_COMBINED_PROB = 0.20
 DENGELI_TOTAL_ODD_MIN = 2.80
-DENGELI_TOTAL_ODD_MAX = 4.80
+DENGELI_TOTAL_ODD_MAX = 4.79
 
 # Surpriz
 SURPRIZ_MIN_CONF = 60.0
 SURPRIZ_MIN_ODD = 1.85
 SURPRIZ_MAX_ODD = 3.50
+SURPRIZ_MIN_COMBINED_PROB = 0.08
 SURPRIZ_TOTAL_ODD_MIN = 4.80
 SURPRIZ_TOTAL_ODD_MAX = 10.00
+
+
+def _effective_odd(p: Prediction) -> float:
+    return float(p.published_odd if p.published_odd is not None else p.iddaa_odd)
+
+
+def _effective_conf(p: Prediction) -> float:
+    return float(p.published_confidence if p.published_confidence is not None else p.confidence_score)
 
 _RESERVE_YOUTH_WOMEN_RE = re.compile(
     r"(\bjong\b|\bu1[789]\b|\bu2[013]\b|\breserves?\b|\bb\s+tak[ıi]m[ıi]\b|\b(ii|iii)\b|\(w\)|\(k\)|\bwomen\b|\blad(y|ies)\b|\bfem[ei]nin[oa]?\b|\bkad[ıi]n\b|\bbayan\b|\byouth\b|\bnext\s+gen\b)",
@@ -221,7 +230,7 @@ def _leg_quality_score(
     top_pick_ids: set[int],
 ) -> float:
     prob = extract_leg_probability(p)
-    conf = float(p.confidence_score)
+    conf = _effective_conf(p)
     edge = _effective_edge_pct(p)
     drop = float(p.odds_drop_pct or 0.0)
     is_major = 1.0 if p.match.is_major_league else 0.0
@@ -259,7 +268,7 @@ def _leg_quality_score(
         )
 
     # SURPRIZ: value edge + EV + model support
-    ev_component = (prob * float(p.iddaa_odd) - 1.0) * 100.0
+    ev_component = (prob * _effective_odd(p) - 1.0) * 100.0
     return (
         (edge if edge is not None else -5.0) * 1.6
         + ev_component * 0.8
@@ -328,7 +337,7 @@ def _best_combo_for_pool(
 
         probs = [extract_leg_probability(p) for p in legs]
         comb_prob = math.prod(probs)
-        total_odd = math.prod(float(p.published_odd or p.iddaa_odd) for p in legs)
+        total_odd = math.prod(_effective_odd(p) for p in legs)
 
         starts = [_ensure_utc(p.match.start_time_utc) for p in legs]
         span_hours = (max(starts) - min(starts)).total_seconds() / 3600.0
@@ -338,7 +347,7 @@ def _best_combo_for_pool(
             if len(legs) == 2:
                 if comb_prob < BANKO_CORE_MIN_COMBINED_PROB:
                     return None
-                if total_odd > BANKO_TOTAL_ODD_MAX:
+                if not (BANKO_TOTAL_ODD_MIN <= total_odd <= BANKO_TOTAL_ODD_MAX):
                     return None
             elif len(legs) == 3:
                 if comb_prob < BANKO_3LEG_MIN_COMBINED_PROB:
@@ -352,10 +361,10 @@ def _best_combo_for_pool(
                     reverse=True,
                 )
                 third_leg = sorted_by_q[2]
-                third_odd = float(third_leg.published_odd or third_leg.iddaa_odd)
+                third_odd = _effective_odd(third_leg)
                 if (
                     extract_leg_probability(third_leg) < BANKO_3LEG_MIN_PROB
-                    or float(third_leg.confidence_score) < BANKO_3LEG_MIN_CONF
+                    or _effective_conf(third_leg) < BANKO_3LEG_MIN_CONF
                     or third_odd > BANKO_3LEG_MAX_ODD
                 ):
                     return None
@@ -367,6 +376,8 @@ def _best_combo_for_pool(
             if not (DENGELI_TOTAL_ODD_MIN <= total_odd <= DENGELI_TOTAL_ODD_MAX):
                 return None
         elif tier == "SURPRIZ":
+            if comb_prob < SURPRIZ_MIN_COMBINED_PROB:
+                return None
             if not (SURPRIZ_TOTAL_ODD_MIN <= total_odd <= SURPRIZ_TOTAL_ODD_MAX):
                 return None
         else:
@@ -604,19 +615,19 @@ def generate_daily_coupons(db: Session) -> list[Coupon]:
         "BANKO": lambda p: (
             not p.trap_warning
             and _passes_banko_quality_armor(p, matches_with_global=matches_with_global)
-            and float(p.confidence_score) >= BANKO_MIN_CONF
+            and _effective_conf(p) >= BANKO_MIN_CONF
             and extract_leg_probability(p) >= BANKO_MIN_PROB
-            and BANKO_MIN_ODD <= float(p.iddaa_odd) <= BANKO_MAX_ODD
+            and BANKO_MIN_ODD <= _effective_odd(p) <= BANKO_MAX_ODD
         ),
         "DENGELI": lambda p: (
             not p.trap_warning
-            and float(p.confidence_score) >= DENGELI_MIN_CONF
+            and _effective_conf(p) >= DENGELI_MIN_CONF
             and extract_leg_probability(p) >= DENGELI_MIN_PROB
-            and DENGELI_MIN_ODD <= float(p.iddaa_odd) <= DENGELI_MAX_ODD
+            and DENGELI_MIN_ODD <= _effective_odd(p) <= DENGELI_MAX_ODD
         ),
         "SURPRIZ": lambda p: (
-            float(p.confidence_score) >= SURPRIZ_MIN_CONF
-            and SURPRIZ_MIN_ODD <= float(p.iddaa_odd) <= SURPRIZ_MAX_ODD
+            _effective_conf(p) >= SURPRIZ_MIN_CONF
+            and SURPRIZ_MIN_ODD <= _effective_odd(p) <= SURPRIZ_MAX_ODD
         ),
     }
 
@@ -654,10 +665,9 @@ def generate_daily_coupons(db: Session) -> list[Coupon]:
                 p.published_prob = round(float(pub_prob_pct) / 100.0, 4) if pub_prob_pct is not None else None
                 p.published_at = now_utc
 
-        total_odd = round(math.prod((p.published_odd or p.iddaa_odd) for p in picked), 2)
+        total_odd = round(math.prod(_effective_odd(p) for p in picked), 2)
         avg_conf = round(
-            sum((p.published_confidence if p.published_confidence is not None else p.confidence_score) for p in picked)
-            / len(picked),
+            sum(_effective_conf(p) for p in picked) / len(picked),
             1,
         )
 
@@ -684,7 +694,7 @@ def generate_daily_coupons(db: Session) -> list[Coupon]:
                 CouponItem(
                     coupon_id=coupon.id,
                     prediction_id=p.id,
-                    odd_at_pick=p.published_odd if p.published_odd is not None else p.iddaa_odd,
+                    odd_at_pick=_effective_odd(p),
                 )
             )
 

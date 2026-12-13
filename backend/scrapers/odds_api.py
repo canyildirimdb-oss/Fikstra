@@ -299,9 +299,10 @@ def sync_the_odds_api(db: Session) -> dict[str, Any]:
             if not quota_readable or remaining_credits is None:
                 break
 
-    # Build candidate list for team matching
-    candidates: list[dict[str, Any]] = []
+    # Build candidate pool grouped by sport_key for strict league-context matching
+    candidates_by_sk: dict[str, list[dict[str, Any]]] = {}
     for sk, evs in events_by_sport.items():
+        bucket = candidates_by_sk.setdefault(sk, [])
         for ev in evs:
             dt = _parse_iso_utc(ev.get("commence_time") or "")
             if not dt:
@@ -309,9 +310,10 @@ def sync_the_odds_api(db: Session) -> dict[str, Any]:
             parsed = _extract_sharp_odds(ev)
             if not parsed["ms"] and not parsed["au25"]:
                 continue
-            candidates.append(
+            bucket.append(
                 {
                     "sport_key": sk,
+                    "league_name": sk,
                     "home_team": ev.get("home_team") or "",
                     "away_team": ev.get("away_team") or "",
                     "start_time_utc": dt,
@@ -319,25 +321,43 @@ def sync_the_odds_api(db: Session) -> dict[str, Any]:
                 }
             )
 
+    stale_cutoff = now - timedelta(hours=24)
     matched_matches = 0
     for m in upcoming_matches:
+        m_sk = _sport_key_for_league(m.league or "", m.country or "")
+        sk_candidates = candidates_by_sk.get(m_sk, []) if m_sk else []
         st = m.start_time_utc
         if st.tzinfo is None:
             st = st.replace(tzinfo=timezone.utc)
-        best = find_best_external_match(
-            m.home_team,
-            m.away_team,
-            st,
-            candidates,
-            time_tolerance_hours=4.0,
-            min_score=72.0,
+        best = (
+            find_best_external_match(
+                m.home_team,
+                m.away_team,
+                st,
+                sk_candidates,
+                time_tolerance_hours=4.0,
+                min_score=72.0,
+                league_name=m.league or "",
+            )
+            if sk_candidates
+            else None
         )
+        odds_rows = db.query(OddsCurrent).filter(OddsCurrent.match_id == m.id).all()
         if not best:
+            for row in odds_rows:
+                if row.global_avg_odd is not None and row.updated_at is not None:
+                    upd_utc = (
+                        row.updated_at.replace(tzinfo=timezone.utc)
+                        if row.updated_at.tzinfo is None
+                        else row.updated_at
+                    )
+                    if upd_utc < stale_cutoff:
+                        row.global_avg_odd = None
+                        row.global_source = None
             continue
 
         parsed = best["parsed"]
         updated_any = False
-        odds_rows = db.query(OddsCurrent).filter(OddsCurrent.match_id == m.id).all()
         for row in odds_rows:
             if row.market_key == "MS" and row.selection_key in parsed["ms"]:
                 row.global_avg_odd = parsed["ms"][row.selection_key]
