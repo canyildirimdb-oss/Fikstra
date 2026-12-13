@@ -158,14 +158,26 @@ class FetchResultList(list):
         self.had_error: bool = False
 
 
-def fetch_espn_events_for_dates(dates_yyyymmdd: list[str], timeout: float = 15.0) -> list[dict[str, Any]]:
-    """Fetch upcoming, live, and recent soccer fixtures from ESPN public API."""
+def fetch_espn_events_for_dates(
+    dates_yyyymmdd: list[str],
+    timeout: float = 15.0,
+    max_budget_sec: float = 35.0,
+) -> list[dict[str, Any]]:
+    """Fetch upcoming, live, and recent soccer fixtures from ESPN public API within a time budget."""
     seen_ids: set[str] = set()
     results = FetchResultList()
+    started = time.monotonic()
+    budget_exhausted = False
 
     with httpx.Client(timeout=timeout, headers={"User-Agent": "Mozilla/5.0"}) as client:
         for d_str in dates_yyyymmdd:
+            if budget_exhausted:
+                break
             for league in ESPN_LEAGUES:
+                if (time.monotonic() - started) >= max_budget_sec:
+                    results.had_error = True
+                    budget_exhausted = True
+                    break
                 url = f"{ESPN_BASE}/{league}/scoreboard?dates={d_str}"
                 try:
                     resp = client.get(url)
@@ -326,14 +338,22 @@ def fetch_espn_event_by_id(espn_id: str, timeout: float = 8.0) -> Optional[dict[
     return ev
 
 
-def fetch_fotmob_matches_for_dates(dates_yyyymmdd: list[str], timeout: float = 10.0) -> list[dict[str, Any]]:
-    """Lightweight FotMob date-based matches fallback (0 Odds API credits)."""
+def fetch_fotmob_matches_for_dates(
+    dates_yyyymmdd: list[str],
+    timeout: float = 10.0,
+    max_budget_sec: float = 20.0,
+) -> list[dict[str, Any]]:
+    """Lightweight FotMob date-based matches fallback (0 Odds API credits) within a time budget."""
     seen_ids: set[str] = set()
     results = FetchResultList()
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    started = time.monotonic()
 
     with httpx.Client(timeout=timeout, headers=headers) as client:
         for d_str in dates_yyyymmdd:
+            if (time.monotonic() - started) >= max_budget_sec:
+                results.had_error = True
+                break
             try:
                 resp = client.get(f"https://www.fotmob.com/api/data/matches?date={d_str}")
                 if resp.status_code != 200:

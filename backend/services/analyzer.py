@@ -700,18 +700,48 @@ def analyze_upcoming_matches(db: Session) -> int:
     """
     now = datetime.now(timezone.utc)
     kickoff_lock = now + timedelta(minutes=5)
-    matches = db.query(Match).filter(Match.status == "SCHEDULED").all()
-    updated_count = 0
-
-    for match in matches:
+    all_scheduled = db.query(Match).filter(Match.status == "SCHEDULED").all()
+    active_matches: list[Match] = []
+    for match in all_scheduled:
         m_start = (
             match.start_time_utc.replace(tzinfo=timezone.utc)
             if match.start_time_utc.tzinfo is None
             else match.start_time_utc
         )
-        if m_start <= kickoff_lock:
-            continue
-        odds_rows = db.query(OddsCurrent).filter(OddsCurrent.match_id == match.id).all()
+        if m_start > kickoff_lock:
+            active_matches.append(match)
+
+    if not active_matches:
+        return 0
+
+    active_mids = [m.id for m in active_matches]
+    odds_by_mid: dict[int, list[OddsCurrent]] = defaultdict(list)
+    hist_by_mid: dict[int, list[OddsHistory]] = defaultdict(list)
+    ctx_by_mid: dict[int, MatchContext] = {}
+    preds_by_key: dict[tuple[int, str, str], Prediction] = {}
+    preds_by_mid: dict[int, list[Prediction]] = defaultdict(list)
+
+    for i in range(0, len(active_mids), 400):
+        chunk = active_mids[i : i + 400]
+        for o in db.query(OddsCurrent).filter(OddsCurrent.match_id.in_(chunk)).all():
+            odds_by_mid[o.match_id].append(o)
+        for h in (
+            db.query(OddsHistory)
+            .filter(OddsHistory.match_id.in_(chunk))
+            .order_by(OddsHistory.recorded_at.asc())
+            .all()
+        ):
+            hist_by_mid[h.match_id].append(h)
+        for c in db.query(MatchContext).filter(MatchContext.match_id.in_(chunk)).all():
+            ctx_by_mid[c.match_id] = c
+        for p in db.query(Prediction).filter(Prediction.match_id.in_(chunk)).all():
+            preds_by_key[(p.match_id, p.market_key, p.selection_key)] = p
+            preds_by_mid[p.match_id].append(p)
+
+    updated_count = 0
+
+    for match in active_matches:
+        odds_rows = odds_by_mid.get(match.id, [])
         if not odds_rows:
             continue
 
@@ -721,17 +751,12 @@ def analyze_upcoming_matches(db: Session) -> int:
             by_market[o.market_key].append(o)
             all_odds_map[(o.market_key, o.selection_key)] = o
 
-        hist_rows = (
-            db.query(OddsHistory)
-            .filter(OddsHistory.match_id == match.id)
-            .order_by(OddsHistory.recorded_at.asc())
-            .all()
-        )
+        hist_rows = hist_by_mid.get(match.id, [])
         hist_by_key: dict[tuple[str, str], list[OddsHistory]] = defaultdict(list)
         for h in hist_rows:
             hist_by_key[(h.market_key, h.selection_key)].append(h)
 
-        ctx = db.query(MatchContext).filter(MatchContext.match_id == match.id).first()
+        ctx = ctx_by_mid.get(match.id)
         dc = _compute_dixon_coles_probs(
             ctx,
             match.data_status or "",
@@ -743,14 +768,21 @@ def analyze_upcoming_matches(db: Session) -> int:
 
         for odd in odds_rows:
             if odd.iddaa_odd < MIN_ODD_RULE:
-                db.query(Prediction).filter(
-                    Prediction.match_id == match.id,
-                    Prediction.market_key == odd.market_key,
-                    Prediction.selection_key == odd.selection_key,
-                    Prediction.status == "PENDING",
-                    Prediction.published_at.is_(None),
-                    ~Prediction.id.in_(select(CouponItem.prediction_id)),
-                ).delete(synchronize_session=False)
+                existing_p = preds_by_key.get((match.id, odd.market_key, odd.selection_key))
+                if existing_p is not None and existing_p.status == "PENDING" and existing_p.published_at is None:
+                    deleted = (
+                        db.query(Prediction)
+                        .filter(
+                            Prediction.id == existing_p.id,
+                            Prediction.status == "PENDING",
+                            Prediction.published_at.is_(None),
+                            ~Prediction.id.in_(select(CouponItem.prediction_id)),
+                        )
+                        .delete(synchronize_session=False)
+                    )
+                    if deleted:
+                        preds_by_key.pop((match.id, odd.market_key, odd.selection_key), None)
+                        preds_by_mid[match.id] = [p for p in preds_by_mid[match.id] if p.id != existing_p.id]
                 continue
 
             p_prob = poisson_map.get((odd.market_key, odd.selection_key)) if poisson_map else None
@@ -897,15 +929,7 @@ def analyze_upcoming_matches(db: Session) -> int:
                 "injury_warning": inj_warn,
             }
 
-            pred = (
-                db.query(Prediction)
-                .filter(
-                    Prediction.match_id == match.id,
-                    Prediction.market_key == odd.market_key,
-                    Prediction.selection_key == odd.selection_key,
-                )
-                .first()
-            )
+            pred = preds_by_key.get((match.id, odd.market_key, odd.selection_key))
             if not pred:
                 pred = Prediction(
                     match_id=match.id,
@@ -922,6 +946,8 @@ def analyze_upcoming_matches(db: Session) -> int:
                     status="PENDING",
                 )
                 db.add(pred)
+                preds_by_key[(match.id, odd.market_key, odd.selection_key)] = pred
+                preds_by_mid[match.id].append(pred)
                 updated_count += 1
             elif pred.status == "PENDING":
                 pred.iddaa_odd = odd.iddaa_odd
@@ -936,11 +962,7 @@ def analyze_upcoming_matches(db: Session) -> int:
 
         # Mark exactly one official #1 top pick per match (frozen once published or match starts/settles)
         db.flush()
-        pending_for_match = (
-            db.query(Prediction)
-            .filter(Prediction.match_id == match.id, Prediction.status == "PENDING")
-            .all()
-        )
+        pending_for_match = [p for p in preds_by_mid.get(match.id, []) if p.status == "PENDING"]
         if pending_for_match:
             m_start = (
                 match.start_time_utc.replace(tzinfo=timezone.utc)

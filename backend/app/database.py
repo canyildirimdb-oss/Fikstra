@@ -143,18 +143,29 @@ def ensure_schema():
     if "predictions" in tables:
         try:
             with engine.begin() as conn:
-                conn.execute(
+                needs_backfill = conn.execute(
                     text(
-                        "UPDATE predictions "
-                        "SET published_at = created_at, "
-                        "published_odd = COALESCE(published_odd, iddaa_odd), "
-                        "published_confidence = COALESCE(published_confidence, confidence_score) "
+                        "SELECT 1 FROM predictions "
                         "WHERE is_top_pick = :t "
                         "AND status IN ('WON', 'LOST', 'VOID') "
-                        "AND published_at IS NULL"
+                        "AND published_at IS NULL "
+                        "LIMIT 1"
                     ),
                     {"t": True},
-                )
+                ).first()
+                if needs_backfill:
+                    conn.execute(
+                        text(
+                            "UPDATE predictions "
+                            "SET published_at = created_at, "
+                            "published_odd = COALESCE(published_odd, iddaa_odd), "
+                            "published_confidence = COALESCE(published_confidence, confidence_score) "
+                            "WHERE is_top_pick = :t "
+                            "AND status IN ('WON', 'LOST', 'VOID') "
+                            "AND published_at IS NULL"
+                        ),
+                        {"t": True},
+                    )
         except Exception:
             pass
 
@@ -181,7 +192,9 @@ def ensure_schema():
     index_stmts = [
         "CREATE INDEX IF NOT EXISTS ix_matches_start_time_utc ON matches (start_time_utc)",
         "CREATE INDEX IF NOT EXISTS ix_predictions_match_id ON predictions (match_id)",
+        "CREATE INDEX IF NOT EXISTS ix_predictions_settled_at ON predictions (settled_at)",
         "CREATE INDEX IF NOT EXISTS ix_predictions_status_top ON predictions (status, is_top_pick)",
+        "CREATE INDEX IF NOT EXISTS ix_coupon_items_prediction_id ON coupon_items (prediction_id)",
         "CREATE INDEX IF NOT EXISTS ix_odds_history_match_recorded ON odds_history (match_id, recorded_at)",
         "CREATE INDEX IF NOT EXISTS ix_coupons_coupon_date ON coupons (coupon_date)",
         "CREATE INDEX IF NOT EXISTS ix_telegram_dispatches_kind_settled ON telegram_dispatches (kind, settled_replied)",
@@ -197,16 +210,37 @@ def ensure_schema():
             conn.execute(text(stmt))
 
     # Clean up any legacy multi-market settled predictions (keep 1 official #1 per match)
-    try:
-        from services.settlement import cleanup_multi_market_settled_predictions
-
-        db = SessionLocal()
+    # Skip full Python scan on startup unless there are actually duplicate top picks or recent VOID rows.
+    if "predictions" in tables:
         try:
-            cleanup_multi_market_settled_predictions(db)
-        finally:
-            db.close()
-    except Exception:
-        pass
+            from datetime import datetime, timedelta, timezone
+            cutoff_3d = datetime.now(timezone.utc) - timedelta(days=3)
+            with engine.connect() as conn:
+                has_dup_top = conn.execute(
+                    text(
+                        "SELECT 1 FROM predictions "
+                        "WHERE status IN ('WON', 'LOST') AND is_top_pick = :t AND settled_at >= :cutoff "
+                        "GROUP BY match_id HAVING COUNT(*) > 1 LIMIT 1"
+                    ),
+                    {"t": True, "cutoff": cutoff_3d},
+                ).first()
+                has_recent_void = conn.execute(
+                    text(
+                        "SELECT 1 FROM predictions "
+                        "WHERE status = 'VOID' AND settled_at >= :cutoff LIMIT 1"
+                    ),
+                    {"cutoff": cutoff_3d},
+                ).first()
+            if has_dup_top or has_recent_void:
+                from services.settlement import cleanup_multi_market_settled_predictions
+
+                db = SessionLocal()
+                try:
+                    cleanup_multi_market_settled_predictions(db)
+                finally:
+                    db.close()
+        except Exception:
+            pass
 
 
 def get_db():

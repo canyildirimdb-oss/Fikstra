@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import combinations
 from typing import Optional
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models import Coupon, CouponItem, Match, Prediction
 from scrapers.iddaa import is_youth_or_women_match
@@ -523,6 +523,7 @@ def generate_daily_coupons(db: Session) -> list[Coupon]:
 
     existing_today = (
         db.query(Coupon)
+        .options(selectinload(Coupon.items).joinedload(CouponItem.prediction).joinedload(Prediction.match))
         .filter(Coupon.coupon_date == today_str)
         .all()
     )
@@ -534,6 +535,7 @@ def generate_daily_coupons(db: Session) -> list[Coupon]:
     # Preserve ALL locked, started, or previous-day PENDING coupons untouched
     all_pending_coupons = (
         db.query(Coupon)
+        .options(selectinload(Coupon.items).joinedload(CouponItem.prediction).joinedload(Prediction.match))
         .filter(Coupon.status == "PENDING")
         .order_by(Coupon.coupon_date.desc(), Coupon.id.desc())
         .all()
@@ -561,6 +563,7 @@ def generate_daily_coupons(db: Session) -> list[Coupon]:
 
     all_pending = (
         db.query(Prediction)
+        .options(joinedload(Prediction.match))
         .join(Match, Prediction.match_id == Match.id)
         .filter(
             Match.status == "SCHEDULED",

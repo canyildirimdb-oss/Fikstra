@@ -45,11 +45,19 @@ router = APIRouter(prefix="/api", tags=["api"])
 
 API_CACHE_TTL_SEC = 60.0
 API_CACHE_MAX_ENTRIES = 200
+API_CACHE_MAX_ENTRY_BYTES = 512 * 1024
+API_CACHE_MAX_TOTAL_BYTES = 8 * 1024 * 1024
 _API_CACHE: dict[str, tuple[float, Any]] = {}
+_API_CACHE_SIZES: dict[str, int] = {}
+_API_CACHE_TOTAL_BYTES = 0
 _LAST_COUPON_LIVE_REFRESH = 0.0
 _COUPON_REFRESH_LOCK = threading.Lock()
 _API_CACHE_LOCK = threading.Lock()
 _RATE_BUCKETS: dict[str, list[float]] = {}
+_RATE_BUCKET_EXPIRES: dict[str, float] = {}
+_RATE_LAST_SWEEP = 0.0
+_RATE_SWEEP_INTERVAL_SEC = 60.0
+_RATE_BUCKETS_MAX_KEYS = 2000
 _RATE_LOCK = threading.Lock()
 
 
@@ -60,12 +68,41 @@ def _extract_client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+def _sweep_rate_buckets_unlocked(now_mono: float) -> int:
+    expired_keys = [
+        k
+        for k, hits in _RATE_BUCKETS.items()
+        if not hits or _RATE_BUCKET_EXPIRES.get(k, hits[-1] + 300.0) <= now_mono
+    ]
+    for k in expired_keys:
+        _RATE_BUCKETS.pop(k, None)
+        _RATE_BUCKET_EXPIRES.pop(k, None)
+    removed = len(expired_keys)
+    while len(_RATE_BUCKETS) > _RATE_BUCKETS_MAX_KEYS:
+        oldest_key = next(iter(_RATE_BUCKETS))
+        _RATE_BUCKETS.pop(oldest_key, None)
+        _RATE_BUCKET_EXPIRES.pop(oldest_key, None)
+        removed += 1
+    return removed
+
+
+def _sweep_rate_buckets(now_mono: Optional[float] = None) -> int:
+    ts = time.monotonic() if now_mono is None else now_mono
+    with _RATE_LOCK:
+        return _sweep_rate_buckets_unlocked(ts)
+
+
 def _enforce_ip_rate_limit(request: Request, bucket: str, max_calls: int = 30, window_sec: float = 60.0) -> None:
+    global _RATE_LAST_SWEEP
     ip = _extract_client_ip(request)
     key = f"{bucket}:{ip}"
     now_mono = time.monotonic()
     with _RATE_LOCK:
+        if (now_mono - _RATE_LAST_SWEEP) >= _RATE_SWEEP_INTERVAL_SEC or len(_RATE_BUCKETS) >= _RATE_BUCKETS_MAX_KEYS:
+            _sweep_rate_buckets_unlocked(now_mono)
+            _RATE_LAST_SWEEP = now_mono
         hits = [ts for ts in _RATE_BUCKETS.get(key, []) if (now_mono - ts) < window_sec]
+        _RATE_BUCKET_EXPIRES[key] = now_mono + window_sec
         if len(hits) >= max_calls:
             _RATE_BUCKETS[key] = hits
             raise HTTPException(status_code=429, detail="Too many requests")
@@ -76,9 +113,25 @@ def _enforce_ip_rate_limit(request: Request, bucket: str, max_calls: int = 30, w
 _is_valid_cron_secret = is_valid_cron_secret
 
 
+def _estimate_cache_bytes(val: Any) -> int:
+    try:
+        return len(json.dumps(val, default=str, ensure_ascii=False).encode("utf-8"))
+    except Exception:
+        return 1024
+
+
+def _cache_pop_unlocked(key: str) -> None:
+    global _API_CACHE_TOTAL_BYTES
+    _API_CACHE.pop(key, None)
+    _API_CACHE_TOTAL_BYTES = max(0, _API_CACHE_TOTAL_BYTES - _API_CACHE_SIZES.pop(key, 0))
+
+
 def clear_api_cache() -> None:
+    global _API_CACHE_TOTAL_BYTES
     with _API_CACHE_LOCK:
         _API_CACHE.clear()
+        _API_CACHE_SIZES.clear()
+        _API_CACHE_TOTAL_BYTES = 0
 
 
 def _cache_get(key: str) -> Any:
@@ -89,7 +142,7 @@ def _cache_get(key: str) -> Any:
             return None
         exp, val = entry
         if now > exp:
-            _API_CACHE.pop(key, None)
+            _cache_pop_unlocked(key)
             return None
         # Refresh LRU position
         _API_CACHE[key] = _API_CACHE.pop(key)
@@ -97,13 +150,26 @@ def _cache_get(key: str) -> Any:
 
 
 def _cache_set(key: str, val: Any, ttl: float = API_CACHE_TTL_SEC) -> Any:
+    global _API_CACHE_TOTAL_BYTES
+    entry_bytes = _estimate_cache_bytes(val)
+    if entry_bytes > API_CACHE_MAX_ENTRY_BYTES:
+        return val
+    now = time.monotonic()
     with _API_CACHE_LOCK:
         if key in _API_CACHE:
-            _API_CACHE.pop(key, None)
-        while len(_API_CACHE) >= API_CACHE_MAX_ENTRIES:
+            _cache_pop_unlocked(key)
+        expired = [k for k, (exp, _) in _API_CACHE.items() if now > exp]
+        for k in expired:
+            _cache_pop_unlocked(k)
+        while _API_CACHE and (
+            len(_API_CACHE) >= API_CACHE_MAX_ENTRIES
+            or (_API_CACHE_TOTAL_BYTES + entry_bytes) > API_CACHE_MAX_TOTAL_BYTES
+        ):
             oldest_key = next(iter(_API_CACHE))
-            _API_CACHE.pop(oldest_key, None)
-        _API_CACHE[key] = (time.monotonic() + ttl, val)
+            _cache_pop_unlocked(oldest_key)
+        _API_CACHE[key] = (now + ttl, val)
+        _API_CACHE_SIZES[key] = entry_bytes
+        _API_CACHE_TOTAL_BYTES += entry_bytes
     return val
 
 
@@ -239,6 +305,38 @@ def _get_official_settled_predictions(
     return [best_by_match[mid] for mid in ordered_match_ids]
 
 
+def _get_official_settled_win_stats(db: Session) -> tuple[int, int]:
+    """Lightweight scalar query returning (won_count, settled_total) without ORM hydration."""
+    eff_conf = func.coalesce(Prediction.published_confidence, Prediction.confidence_score)
+    eff_odd = func.coalesce(Prediction.published_odd, Prediction.iddaa_odd)
+    rows = (
+        db.query(Prediction.match_id, Prediction.status)
+        .join(Match, Prediction.match_id == Match.id)
+        .filter(
+            Prediction.status.in_(["WON", "LOST"]),
+            Prediction.is_top_pick.is_(True),
+            eff_conf >= 60.0,
+            eff_odd >= MIN_ODD_RULE,
+            eff_odd < MAX_HIGHLIGHT_ODD,
+            Prediction.published_at.isnot(None),
+            Prediction.published_at < Match.start_time_utc,
+        )
+        .order_by(Match.start_time_utc.desc(), Prediction.id.desc())
+        .all()
+    )
+    seen_match_ids: set[int] = set()
+    won_cnt = 0
+    total_cnt = 0
+    for mid, st in rows:
+        if mid in seen_match_ids:
+            continue
+        seen_match_ids.add(mid)
+        total_cnt += 1
+        if st == "WON":
+            won_cnt += 1
+    return won_cnt, total_cnt
+
+
 @router.get("/dashboard/summary")
 def get_dashboard_summary(db: Session = Depends(get_db)):
     cached = _cache_get("dashboard_summary")
@@ -262,10 +360,8 @@ def get_dashboard_summary(db: Session = Depends(get_db)):
         minutes_ago = max(0, int((datetime.now(timezone.utc) - fin).total_seconds() // 60))
         last_sync_iso = fin.isoformat()
 
-    settled_preds = _get_official_settled_predictions(db, include_void=False, order_asc=False)
-
-    won_cnt = sum(1 for p in settled_preds if p.status == "WON")
-    win_rate = round((won_cnt / len(settled_preds)) * 100.0, 1) if settled_preds else None
+    won_cnt, settled_total = _get_official_settled_win_stats(db)
+    win_rate = round((won_cnt / settled_total) * 100.0, 1) if settled_total else None
 
     kickoff_lock = datetime.now(timezone.utc) + timedelta(minutes=5)
     eff_conf_expr = func.coalesce(Prediction.published_confidence, Prediction.confidence_score)
@@ -341,7 +437,7 @@ def get_dashboard_summary(db: Session = Depends(get_db)):
             "last_sync_at": last_sync_iso,
             "minutes_ago": minutes_ago,
             "overall_win_rate": win_rate,
-            "settled_total": len(settled_preds),
+            "settled_total": settled_total,
             "active_matches_count": db.query(Match).filter(Match.status == "SCHEDULED").count(),
             "top_confidence": _mini(top_conf),
             "best_value": _mini(best_val),
@@ -373,53 +469,63 @@ def get_predictions(
     kickoff_lock = datetime.now(timezone.utc) + timedelta(minutes=5)
     eff_conf = func.coalesce(Prediction.published_confidence, Prediction.confidence_score)
     eff_odd = func.coalesce(Prediction.published_odd, Prediction.iddaa_odd)
-    q = (
-        db.query(Prediction)
-        .options(joinedload(Prediction.match).joinedload(Match.context))
-        .join(Match, Prediction.match_id == Match.id)
-        .filter(
-            Match.status == "SCHEDULED",
-            Match.start_time_utc > kickoff_lock,
-            Prediction.status == "PENDING",
-            eff_odd >= max(MIN_ODD_RULE, min_odd),
-            eff_odd < MAX_HIGHLIGHT_ODD,
-            eff_conf >= min_confidence,
-        )
-    )
+    filters = [
+        Match.status == "SCHEDULED",
+        Match.start_time_utc > kickoff_lock,
+        Prediction.status == "PENDING",
+        eff_odd >= max(MIN_ODD_RULE, min_odd),
+        eff_odd < MAX_HIGHLIGHT_ODD,
+        eff_conf >= min_confidence,
+    ]
     if min_confidence >= 60.0:
-        q = q.filter(Prediction.is_top_pick.is_(True))
+        filters.append(Prediction.is_top_pick.is_(True))
     if major_only:
-        q = q.filter(Match.is_major_league.is_(True))
+        filters.append(Match.is_major_league.is_(True))
     if market and market != "ALL":
-        q = q.filter(Prediction.market_key == market)
-
-    preds = q.order_by(eff_conf.desc(), Prediction.is_top_pick.desc()).all()
+        filters.append(Prediction.market_key == market)
+    if today_only:
+        now_tr = tr_now()
+        tr_day_start = now_tr.replace(hour=0, minute=0, second=0, microsecond=0)
+        utc_start = tr_day_start.astimezone(timezone.utc)
+        utc_end = (tr_day_start + timedelta(days=1)).astimezone(timezone.utc)
+        filters.extend([Match.start_time_utc >= utc_start, Match.start_time_utc < utc_end])
 
     search_low = (search or "").strip().lower()
-    seen_matches: set[int] = set()
-    selected_preds: list[Prediction] = []
-    now_utc = datetime.now(timezone.utc)
+    if search_low:
+        like_pat = f"%{search_low}%"
+        filters.append(
+            or_(
+                func.lower(Match.home_team).like(like_pat),
+                func.lower(Match.away_team).like(like_pat),
+                func.lower(Match.league).like(like_pat),
+            )
+        )
 
-    for p in preds:
-        m = p.match
-        m_start = m.start_time_utc.replace(tzinfo=timezone.utc) if m.start_time_utc.tzinfo is None else m.start_time_utc
-        if m_start <= now_utc:
-            continue
-        if today_only and not is_tr_same_day(m.start_time_utc):
-            continue
-        if search_low and (
-            search_low not in m.home_team.lower()
-            and search_low not in m.away_team.lower()
-            and search_low not in m.league.lower()
-        ):
-            continue
-        # One best pick per match on the main feed
-        if m.id in seen_matches:
-            continue
-        seen_matches.add(m.id)
-        selected_preds.append(p)
-        if len(selected_preds) >= limit:
-            break
+    rn_subq = (
+        db.query(
+            Prediction.id.label("pid"),
+            func.row_number()
+            .over(
+                partition_by=Prediction.match_id,
+                order_by=(eff_conf.desc(), Prediction.is_top_pick.desc(), Prediction.id.desc()),
+            )
+            .label("rn"),
+        )
+        .join(Match, Prediction.match_id == Match.id)
+        .filter(*filters)
+        .subquery()
+    )
+
+    selected_preds = (
+        db.query(Prediction)
+        .options(joinedload(Prediction.match).joinedload(Match.context))
+        .join(rn_subq, Prediction.id == rn_subq.c.pid)
+        .join(Match, Prediction.match_id == Match.id)
+        .filter(rn_subq.c.rn == 1)
+        .order_by(eff_conf.desc(), Prediction.is_top_pick.desc())
+        .limit(limit)
+        .all()
+    )
 
     # Batch-load OddsCurrent to avoid N+1 queries
     match_ids = [p.match_id for p in selected_preds]
@@ -910,7 +1016,8 @@ def get_performance(db: Session = Depends(get_db)):
     if cached is not None:
         return cached
 
-    settled = _get_official_settled_predictions(db, include_void=False, order_asc=False)
+    all_settled = _get_official_settled_predictions(db, include_void=True, order_asc=False)
+    settled = [p for p in all_settled if p.status in ("WON", "LOST")]
     won = sum(1 for p in settled if p.status == "WON")
     total = len(settled)
     win_rate = round((won / total) * 100.0, 1) if total else None
@@ -940,15 +1047,27 @@ def get_performance(db: Session = Depends(get_db)):
         for d_key, vals in sorted(by_day.items(), key=lambda kv: kv[0])
     ]
 
-    # Coupon tier stats
+    # Coupon tier stats (single SQL aggregation)
+    tier_counts: dict[str, dict[str, int]] = {t: {"WON": 0, "LOST": 0} for t in ("BANKO", "DENGELI", "SURPRIZ")}
+    for c_tier, c_status, c_cnt in (
+        db.query(Coupon.tier, Coupon.status, func.count(Coupon.id))
+        .filter(
+            Coupon.tier.in_(["BANKO", "DENGELI", "SURPRIZ"]),
+            Coupon.status.in_(["WON", "LOST"]),
+        )
+        .group_by(Coupon.tier, Coupon.status)
+        .all()
+    ):
+        if c_tier in tier_counts and c_status in tier_counts[c_tier]:
+            tier_counts[c_tier][c_status] = int(c_cnt or 0)
     tier_stats = {}
     for tier in ("BANKO", "DENGELI", "SURPRIZ"):
-        cs = db.query(Coupon).filter(Coupon.tier == tier, Coupon.status.in_(["WON", "LOST"])).all()
-        c_won = sum(1 for x in cs if x.status == "WON")
+        c_won = tier_counts[tier]["WON"]
+        c_total = c_won + tier_counts[tier]["LOST"]
         tier_stats[tier] = {
-            "total": len(cs),
+            "total": c_total,
             "won": c_won,
-            "win_rate": round((c_won / len(cs)) * 100.0, 1) if cs else None,
+            "win_rate": round((c_won / c_total) * 100.0, 1) if c_total else None,
         }
 
     # CLV, Brier Score, Confidence Tiers (60-67, 68-74, 75+), and Calibration Bands
@@ -1039,9 +1158,9 @@ def get_performance(db: Session = Depends(get_db)):
     archive = [_serialize_archive_item(p) for p in settled[:50]]
     archive_counts = _compute_archive_counts(settled)
 
-    breakdown = _compute_performance_breakdown(db)
+    breakdown = _compute_performance_breakdown(db, rows=all_settled)
     strongest_market = _select_strongest_market(breakdown.get("by_market", []))
-    virtual_bankroll = _compute_virtual_bankroll(db)
+    virtual_bankroll = _compute_virtual_bankroll(db, rows=list(reversed(all_settled)))
 
     return _cache_set(
         "performance",
@@ -1099,8 +1218,15 @@ def get_performance_archive(
     }
 
 
-def _compute_virtual_bankroll(db: Session) -> dict[str, Any]:
-    ordered = _get_official_settled_predictions(db, include_void=True, order_asc=True)
+def _compute_virtual_bankroll(
+    db: Session,
+    rows: Optional[list[Prediction]] = None,
+) -> dict[str, Any]:
+    ordered = (
+        rows
+        if rows is not None
+        else _get_official_settled_predictions(db, include_void=True, order_asc=True)
+    )
 
     decided_rows = [p for p in ordered if p.status in {"WON", "LOST"}]
     decided_count = len(decided_rows)
@@ -1180,8 +1306,12 @@ def _format_pick_short(market_key: str, selection_key: str) -> str:
     return format_pick_tr(market_key, selection_key)
 
 
-def _compute_performance_breakdown(db: Session) -> dict[str, list[dict[str, Any]]]:
-    rows = _get_official_settled_predictions(db, include_void=True, order_asc=False)
+def _compute_performance_breakdown(
+    db: Session,
+    rows: Optional[list[Prediction]] = None,
+) -> dict[str, list[dict[str, Any]]]:
+    if rows is None:
+        rows = _get_official_settled_predictions(db, include_void=True, order_asc=False)
     by_league: dict[str, dict[str, int]] = defaultdict(lambda: {"won": 0, "lost": 0, "void": 0})
     by_market: dict[str, dict[str, int]] = defaultdict(lambda: {"won": 0, "lost": 0, "void": 0})
 

@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,7 +14,7 @@ from urllib.parse import urlparse
 
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import or_, text
@@ -113,34 +114,32 @@ app.include_router(api_router)
 LAST_SETTLE_KEY = "system:last_settle_at"
 
 
-@app.get("/api/health")
-def health_check(db: Session = Depends(get_db)):
-    last_sync = db.query(SyncLog).order_by(SyncLog.started_at.desc()).first()
-    last_ts = None
-    if last_sync:
-        dt = last_sync.finished_at or last_sync.started_at
-        if dt:
-            last_ts = dt.isoformat()
+@app.api_route("/api/health", methods=["GET", "HEAD"])
+def health_check(request: Request, db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception:
+        if request.method == "HEAD":
+            return Response(status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "error", "brand": "Fikstra", "db": "unavailable"},
+        )
+    if request.method == "HEAD":
+        return Response(status_code=status.HTTP_200_OK)
+    return {"status": "ok", "brand": "Fikstra", "db": "ok"}
 
-    last_settle_at = None
-    settle_row = db.query(ScraperCache).filter(ScraperCache.cache_key == LAST_SETTLE_KEY).first()
-    if settle_row and settle_row.payload_json:
-        try:
-            last_settle_at = json.loads(settle_row.payload_json).get("settled_at")
-        except json.JSONDecodeError:
-            last_settle_at = None
 
-    pending_coupons_count = db.query(Coupon).filter(Coupon.status == "PENDING").count()
-
-    return {
-        "status": "ok",
-        "brand": "Fikstra",
-        "sync_running": is_sync_running(db),
-        "last_sync_at": last_ts,
-        "last_sync_status": last_sync.status if last_sync else None,
-        "last_settle_at": last_settle_at,
-        "pending_coupons_count": pending_coupons_count,
-    }
+def _cron_error_response(mode: str, started_mono: float, exc: Exception) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "status": "error",
+            "mode": mode,
+            "duration_ms": max(0, int((time.monotonic() - started_mono) * 1000)),
+            "error": type(exc).__name__,
+        },
+    )
 
 
 @app.api_route("/api/cron/settle", methods=["GET", "POST"], status_code=status.HTTP_200_OK)
@@ -151,18 +150,35 @@ def trigger_cron_settle(
     """
     Lightweight, 0-Odds-API-credit settlement endpoint.
     Only fetches external scores if there are unsettled matches with active predictions/coupons
-    started in the last 48h (and >=95m ago).
+    started in the last 7d (and >=95m ago). Returns a compact <1KB JSON summary.
     """
     _verify_cron_secret(x_cron_secret)
+    t0 = time.monotonic()
 
     if not _SETTLE_LOCK.acquire(blocking=False):
-        return {"status": "already_running", "skipped_external": True, "settled_matches": 0, "odds_api_credits_used": 0}
+        return {
+            "status": "already_running",
+            "mode": "settle",
+            "duration_ms": max(0, int((time.monotonic() - t0) * 1000)),
+            "skipped_external": True,
+            "settled_matches": 0,
+            "settled_coupons": 0,
+            "odds_api_credits_used": 0,
+        }
 
     pg_lock_conn: Any = None
     try:
         pg_locked, pg_lock_conn = acquire_pg_advisory_lock(db.get_bind(), PG_PIPELINE_LOCK_KEY)
         if not pg_locked:
-            return {"status": "already_running", "skipped_external": True, "settled_matches": 0, "odds_api_credits_used": 0}
+            return {
+                "status": "already_running",
+                "mode": "settle",
+                "duration_ms": max(0, int((time.monotonic() - t0) * 1000)),
+                "skipped_external": True,
+                "settled_matches": 0,
+                "settled_coupons": 0,
+                "odds_api_credits_used": 0,
+            }
 
         now = datetime.now(timezone.utc)
         window_start = now - timedelta(days=7)
@@ -188,9 +204,9 @@ def trigger_cron_settle(
         )
 
         settled_matches = 0
+        settled_coupons = 0
         if has_unsettled:
             settled_matches = settle_finished_matches(db)
-            settled_coupons = 0
         else:
             from services.settlement import refresh_live_coupon_matches
             settled_matches = refresh_live_coupon_matches(db)
@@ -225,10 +241,16 @@ def trigger_cron_settle(
 
         return {
             "status": "ok",
+            "mode": "settle",
+            "duration_ms": max(0, int((time.monotonic() - t0) * 1000)),
             "skipped_external": not has_unsettled,
-            "settled_matches": settled_matches,
+            "settled_matches": int(settled_matches or 0),
+            "settled_coupons": int(settled_coupons or 0),
             "odds_api_credits_used": 0,
         }
+    except Exception as exc:
+        logger.exception("Cron settle failed")
+        return _cron_error_response("settle", t0, exc)
     finally:
         release_pg_advisory_lock(pg_lock_conn, PG_PIPELINE_LOCK_KEY)
         _SETTLE_LOCK.release()
@@ -243,22 +265,29 @@ def trigger_cron_sync(
     db: Session = Depends(get_db),
 ):
     _verify_cron_secret(x_cron_secret)
+    t0 = time.monotonic()
 
-    if is_sync_running(db):
-        response.status_code = status.HTTP_200_OK
+    try:
+        if is_sync_running(db):
+            response.status_code = status.HTTP_200_OK
+            return {
+                "status": "already_running",
+                "mode": "sync",
+                "duration_ms": max(0, int((time.monotonic() - t0) * 1000)),
+                "queued": False,
+            }
+
+        background_tasks.add_task(run_sync_pipeline, skip_odds_api=skip_odds_api)
+        response.status_code = status.HTTP_202_ACCEPTED
         return {
-            "status": "already_running",
-            "queued": False,
-            "message": "Sync already running in background",
+            "status": "accepted",
+            "mode": "sync",
+            "duration_ms": max(0, int((time.monotonic() - t0) * 1000)),
+            "queued": True,
         }
-
-    background_tasks.add_task(run_sync_pipeline, skip_odds_api=skip_odds_api)
-    response.status_code = status.HTTP_202_ACCEPTED
-    return {
-        "status": "accepted",
-        "queued": True,
-        "message": "Sync started in background",
-    }
+    except Exception as exc:
+        logger.exception("Cron sync failed")
+        return _cron_error_response("sync", t0, exc)
 
 
 class PushSubscribeIn(BaseModel):

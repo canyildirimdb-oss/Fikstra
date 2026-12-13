@@ -750,15 +750,17 @@ def refresh_all_active_forms(
     cutoff_2h = now_utc - timedelta(hours=2)
     cached_results: dict[str, dict[str, Any]] = {}
     if not force_refresh:
-        for row in db.query(ScraperCache).filter(ScraperCache.cache_key.like("global_team_recent:v5:%")).all():
-            if not row.updated_at:
-                continue
-            upd = row.updated_at.replace(tzinfo=timezone.utc) if row.updated_at.tzinfo is None else row.updated_at
-            if upd < cutoff_2h:
-                continue
-            ck = row.cache_key.removeprefix("global_team_recent:v5:")
+        for ck_full, payload_json in (
+            db.query(ScraperCache.cache_key, ScraperCache.payload_json)
+            .filter(
+                ScraperCache.cache_key.like("global_team_recent:v5:%"),
+                ScraperCache.updated_at >= cutoff_2h,
+            )
+            .all()
+        ):
+            ck = ck_full.removeprefix("global_team_recent:v5:")
             try:
-                payload = json.loads(row.payload_json)
+                payload = json.loads(payload_json)
                 if isinstance(payload, dict) and payload.get("recent_matches"):
                     cached_results[ck] = payload
             except Exception:
@@ -767,15 +769,17 @@ def refresh_all_active_forms(
     existing_recent_mids: set[int] = set()
     if only_missing:
         cutoff_6h = now_utc - timedelta(hours=6)
-        for row in db.query(ScraperCache).filter(ScraperCache.cache_key.like("recent_v4:%")).all():
-            if not row.updated_at:
-                continue
-            upd = row.updated_at.replace(tzinfo=timezone.utc) if row.updated_at.tzinfo is None else row.updated_at
-            if upd < cutoff_6h:
-                continue
+        for ck_full, payload_json in (
+            db.query(ScraperCache.cache_key, ScraperCache.payload_json)
+            .filter(
+                ScraperCache.cache_key.like("recent_v4:%"),
+                ScraperCache.updated_at >= cutoff_6h,
+            )
+            .all()
+        ):
             try:
-                mid_int = int(row.cache_key.removeprefix("recent_v4:"))
-                payload = json.loads(row.payload_json)
+                mid_int = int(ck_full.removeprefix("recent_v4:"))
+                payload = json.loads(payload_json)
                 if isinstance(payload, dict) and (payload.get("home") or payload.get("away")):
                     existing_recent_mids.add(mid_int)
             except Exception:
